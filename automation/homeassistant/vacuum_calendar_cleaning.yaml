@@ -87,12 +87,12 @@ triggers:
     entity_id: !input calendar_entity
     trigger: calendar
 
-condition:
+conditions:
   # Only continue if the calendar event title contains our search term (case-insensitive)
   - condition: template
     value_template: "{{ (summary_filter | trim | lower) in (trigger.calendar_event.summary | lower) }}"
 
-action:
+actions:
   # Calls a helper script to check if a specific task exists on the To-Do list
   # The script must return a response_variable (available in HA 2023.7+)
   - action: script.todo_check_task

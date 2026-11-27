@@ -62,8 +62,12 @@ triggers:
   - trigger: state
     entity_id: !input task_status_sensor
     to: "completed"
+    not_from:
+      - "unavailable"
+      - "unknown"
+      - "idle"
 
-condition:
+conditions:
   - condition: template
     value_template: >-
       {{ trigger.from_state is not none and trigger.from_state.state not in ['unavailable', 'unknown', 'idle'] }}
@@ -71,6 +75,7 @@ condition:
 variables:
   vacuum_ent: !input vacuum_entity 
   vacuum_name_input: !input vacuum_name
+  notification_script: !input notification_script
   consumable_script: !input consumable_check_script
   corridor_rooms_input: !input corridor_rooms
   dev_id: "{{ device_id(vacuum_ent) }}"
@@ -81,6 +86,8 @@ variables:
   robot_name: >-
     {% if vacuum_name_input | trim != '' %}
       {{ vacuum_name_input | trim }}
+    {% elif entity_name is defined and entity_name(vacuum_ent) %}
+      {{ entity_name(vacuum_ent) }}
     {% elif state_attr(vacuum_ent, 'friendly_name') %}
       {{ state_attr(vacuum_ent, 'friendly_name') }}
     {% else %}
@@ -127,7 +134,7 @@ variables:
     {%- endif -%}
     {{ ns.all_rooms | selectattr('id', 'in', skipped_ids) | map(attribute='name') | list }}
 
-action:
+actions:
   # Reset the rooms to clean helper to empty the queue
   - if:
       - condition: template

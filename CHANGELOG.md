@@ -19,6 +19,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - Schema & Jinja Syntax Compiler (schema validation and compilation of 103+ Jinja templates across all 7 blueprints, plus compilation of 173+ templates across all 92 `ha-scripts/` files).
 
 ### Changed
+- **Vacuum Blueprint Runtime Reliability Fixes (`vacuum_reset.yaml`, `vacuum_queue_manager.yaml`, `tests/test_vacuum_automations.py`):**
+  - Added missing `notification_script: !input notification_script` variable binding in both `vacuum_reset.yaml` and `vacuum_queue_manager.yaml` (resolves `UndefinedError` on TTS notification checks), plus a unit test schema assertion covering both blueprints.
+  - Changed `vacuum_queue_manager.yaml` from `mode: single` to `mode: queued` (`max: 10`) to avoid dropping rapid undocking/segment transition triggers.
+- **Home Assistant 2026.11 Automation & Blueprint Alignment (`vacuum_calendar_cleaning.yaml`, `vacuum_queue_manager.yaml`, `vacuum_reset.yaml`, `tests/test_vacuum_automations.py`):**
+  - Migrated top-level blueprint keys to modern plural syntax (`triggers:`, `conditions:`, `actions:`) across automation blueprints and updated unit test schema references accordingly.
+  - Added trigger-level `not_from: ["unavailable", "unknown", "idle"]` state guard on `vacuum_reset.yaml` to complement its template condition against spurious reload/restart transitions.
+  - Updated `robot_name` variable resolution in `vacuum_queue_manager.yaml` and `vacuum_reset.yaml` to prefer the Home Assistant 2026.11 `entity_name()` Jinja helper (guarded by `entity_name is defined`) with `friendly_name` fallback.
 - **Queue Manager Automation Blueprint (`vacuum_queue_manager.yaml`):**
   - Re-ordered choose cases so that **Expected Next Room** is evaluated first with highest priority before the corridor pass-through check, ensuring corridors at the head of the queue are cleanly processed and popped.
   - Made corridor room parsing type-safe and resilient against string/integer type mismatches in Jinja filtering.

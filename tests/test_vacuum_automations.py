@@ -189,7 +189,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         even if the room is a corridor (e.g. [6, 1, 2] with active_segment=6).
         """
         choose_block = None
-        for step in self.queue_mgr_blueprint["action"]:
+        for step in self.queue_mgr_blueprint["actions"]:
             if "choose" in step:
                 choose_block = step["choose"]
                 break
@@ -219,7 +219,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         Case 2 (Pass-through) must trigger and ignore the transit.
         """
         choose_block = None
-        for step in self.queue_mgr_blueprint["action"]:
+        for step in self.queue_mgr_blueprint["actions"]:
             if "choose" in step:
                 choose_block = step["choose"]
                 break
@@ -255,7 +255,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         Case 3 should calculate skipped rooms as [1, 2] only, NOT including Corridor 6.
         """
         choose_block = None
-        for step in self.queue_mgr_blueprint["action"]:
+        for step in self.queue_mgr_blueprint["actions"]:
             if "choose" in step:
                 choose_block = step["choose"]
                 break
@@ -287,7 +287,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         Case 3 condition must evaluate to FALSE to prevent stale current_segment from falsely skipping rooms.
         """
         choose_block = None
-        for step in self.queue_mgr_blueprint["action"]:
+        for step in self.queue_mgr_blueprint["actions"]:
             if "choose" in step:
                 choose_block = step["choose"]
                 break
@@ -358,7 +358,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         - Vacuum-only without skips
         - Name prefix handling (avoiding 'The The')
         """
-        action_seq = self.reset_blueprint["action"]
+        action_seq = self.reset_blueprint["actions"]
         notify_step = None
         for step in action_seq:
             if "if" in step:
@@ -424,7 +424,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         clean integer arrays from various text helper state formats.
         """
         queue_var_tmpl = None
-        for step in self.queue_mgr_blueprint["action"]:
+        for step in self.queue_mgr_blueprint["actions"]:
             if "variables" in step and "current_queue" in step["variables"]:
                 queue_var_tmpl = step["variables"]["current_queue"]
                 break
@@ -466,7 +466,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         A To-Do maintenance task ('Replace water and clean the robot') must only be created
         if the cycle was NOT vacuum-only.
         """
-        action_seq = self.reset_blueprint["action"]
+        action_seq = self.reset_blueprint["actions"]
         todo_step = None
         for step in action_seq:
             if "if" in step:
@@ -496,7 +496,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         e.g., Queue [1, 6, 2, 7], jump to 2. Room 1 is skipped, Corridor 6 is preserved -> [6, 7].
         """
         choose_block = None
-        for step in self.queue_mgr_blueprint["action"]:
+        for step in self.queue_mgr_blueprint["actions"]:
             if "choose" in step:
                 choose_block = step["choose"]
                 break
@@ -524,7 +524,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         vacuum_reset.yaml condition must only allow execution when transitioning from an active state,
         blocking spurious runs during Home Assistant restarts (from_state unknown/unavailable/idle/None).
         """
-        cond_tmpl = self.reset_blueprint["condition"][0]["value_template"]
+        cond_tmpl = self.reset_blueprint["conditions"][0]["value_template"]
 
         class MockState:
             def __init__(self, s):
@@ -541,6 +541,10 @@ class TestVacuumBlueprints(unittest.TestCase):
         self.assertFalse(self._is_ha_truthy(self.env.from_string(cond_tmpl).render(trigger=MockTrigger("idle"))))
         self.assertFalse(self._is_ha_truthy(self.env.from_string(cond_tmpl).render(trigger=MockTrigger(None))))
 
+        # HA 2026.11 trigger-level guard
+        reset_trigger = self.reset_blueprint["triggers"][0]
+        self.assertEqual(set(reset_trigger["not_from"]), {"unavailable", "unknown", "idle"})
+
     # -------------------------------------------------------------------------
     # Scenario 15: Queue Manager Mop Washing Guard Condition
     # -------------------------------------------------------------------------
@@ -549,7 +553,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         When the robot pauses cleaning to wash/dry mop pads ('washing', 'returning_to_wash', 'drying'),
         the queue manager condition must evaluate to FALSE so mid-wash segment resets don't mutate the queue.
         """
-        cond_tmpl = self.queue_mgr_blueprint["condition"][0]["value_template"]
+        cond_tmpl = self.queue_mgr_blueprint["conditions"][0]["value_template"]
 
         def mock_states_for(status):
             return lambda ent: status
@@ -577,7 +581,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         the automation halts so queue resetting is left exclusively to vacuum_reset.yaml.
         """
         susp_tmpl = None
-        for step in self.queue_mgr_blueprint["action"]:
+        for step in self.queue_mgr_blueprint["actions"]:
             if "if" in step:
                 cond = step["if"][0]
                 if "states(vacuum_ent) in ['returning', 'docked', 'idle']" in cond.get("value_template", ""):
@@ -600,8 +604,9 @@ class TestVacuumBlueprints(unittest.TestCase):
         """
         Test robot_name variable hierarchy:
         1. Custom input text (if configured)
-        2. Friendly name attribute
-        3. Generic fallback 'robot vacuum'
+        2. HA 2026.11+ entity_name() helper (when defined)
+        3. Friendly name attribute
+        4. Generic fallback 'robot vacuum'
         """
         name_tmpl = self.reset_blueprint["variables"]["robot_name"]
 
@@ -616,7 +621,16 @@ class TestVacuumBlueprints(unittest.TestCase):
         ).strip()
         self.assertEqual(res1, "First Floor vacuum")
 
-        # 2. Custom input empty, friendly_name present
+        # 2. Custom input empty, entity_name() defined (2026.11+)
+        res_entity_fn = self.env.from_string(name_tmpl).render(
+            vacuum_name_input="",
+            vacuum_ent="vacuum.og1_robot",
+            entity_name=lambda ent: "OG1 Robot Vacuum",
+            state_attr=mock_attr_name("Dreame Bot L10s Ultra"),
+        ).strip()
+        self.assertEqual(res_entity_fn, "OG1 Robot Vacuum")
+
+        # 3. Custom input empty, entity_name unavailable, friendly_name present
         res2 = self.env.from_string(name_tmpl).render(
             vacuum_name_input="",
             vacuum_ent="vacuum.og1_robot",
@@ -624,7 +638,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         ).strip()
         self.assertEqual(res2, "Dreame Bot L10s Ultra")
 
-        # 3. Both empty
+        # 4. All empty
         res3 = self.env.from_string(name_tmpl).render(
             vacuum_name_input="",
             vacuum_ent="vacuum.og1_robot",
@@ -706,7 +720,7 @@ class TestVacuumBlueprints(unittest.TestCase):
         If either queue_text_helper or currently_cleaned_helper is missing ('none'),
         the guard step must evaluate to True to raise a persistent notification and stop.
         """
-        missing_tmpl = self.queue_mgr_blueprint["action"][0]["if"][0]["value_template"]
+        missing_tmpl = self.queue_mgr_blueprint["actions"][0]["if"][0]["value_template"]
 
         # Both present -> False
         res_ok = self.env.from_string(missing_tmpl).render(
@@ -753,7 +767,7 @@ class TestVacuumCalendarCleaning(unittest.TestCase):
 
     def test_calendar_summary_match_case_insensitive(self):
         """Verify summary filter case insensitivity, whitespace trimming, and substring matching."""
-        cond_tmpl = self.blueprint["condition"][0]["value_template"]
+        cond_tmpl = self.blueprint["conditions"][0]["value_template"]
 
         class MockEvent:
             def __init__(self, s):
@@ -818,7 +832,7 @@ class TestVacuumCalendarCleaning(unittest.TestCase):
 
     def test_calendar_maintenance_task_gate(self):
         """Verify cleaning is blocked if maintenance task already exists on To-Do list."""
-        gate_tmpl = self.blueprint["action"][1]["if"][0]["value_template"]
+        gate_tmpl = self.blueprint["actions"][1]["if"][0]["value_template"]
 
         class MockTaskCheck:
             def __init__(self, exists):
@@ -834,7 +848,7 @@ class TestVacuumCalendarCleaning(unittest.TestCase):
 
     def test_calendar_queue_json_serialization(self):
         """Verify queue JSON serialization for input_text helper."""
-        pop_tmpl = self.blueprint["action"][1]["then"][0]["then"][0]["data"]["value"]
+        pop_tmpl = self.blueprint["actions"][1]["then"][0]["then"][0]["data"]["value"]
         res = self.env.from_string(pop_tmpl).render(cleaning_sequence=[1, 3, 5])
         self.assertEqual(str(res).replace(" ", ""), "[1,3,5]")
 
@@ -1029,6 +1043,11 @@ class TestBlueprintSchemasAndSyntax(unittest.TestCase):
             self.assertIn("domain", data["blueprint"], f"{fpath} blueprint missing 'domain'")
             self.assertIn(data["blueprint"]["domain"], ["automation", "script"], f"Invalid domain in {fpath}")
             self.assertIn("input", data["blueprint"], f"{fpath} blueprint missing 'input'")
+
+        for apath in ("ha-blueprints/automation/homeassistant/vacuum_reset.yaml", "ha-blueprints/automation/homeassistant/vacuum_queue_manager.yaml"):
+            with open(apath, "r", encoding="utf-8") as f:
+                adata = yaml.safe_load(f)
+            self.assertIn("notification_script", adata.get("variables", {}), f"{apath} must bind notification_script in variables")
 
     def test_all_blueprints_jinja_syntax_compilation(self):
         """Extract and compile every Jinja2 template string across all 7 blueprint files."""

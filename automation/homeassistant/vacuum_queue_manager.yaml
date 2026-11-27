@@ -40,18 +40,22 @@ blueprint:
       selector:
         text: {}
 
-mode: single
+mode: queued
+max: 10
 
 variables:
   # Identify device and entities associated with the vacuum
   vacuum_ent: !input vacuum_entity
   vacuum_name_input: !input vacuum_name
+  notification_script: !input notification_script
   dev_id: "{{ device_id(vacuum_ent) }}"
   
   # Derive identifiable robot name for announcements
   robot_name: >-
     {% if vacuum_name_input | trim != '' %}
       {{ vacuum_name_input | trim }}
+    {% elif entity_name is defined and entity_name(vacuum_ent) %}
+      {{ entity_name(vacuum_ent) }}
     {% elif state_attr(vacuum_ent, 'friendly_name') %}
       {{ state_attr(vacuum_ent, 'friendly_name') }}
     {% else %}
@@ -72,7 +76,7 @@ variables:
   state_sensor: "{{ dev_entities | select('match', '^sensor\\..*_state$') | first | default('none') }}"
 
 # 1. TRIGGER: Specifically watching for undocking and segment transitions
-trigger:
+triggers:
   - trigger: state
     entity_id: !input vacuum_entity
     from: docked
@@ -81,13 +85,13 @@ trigger:
     entity_id: !input vacuum_entity
     attribute: current_segment
 
-condition:
+conditions:
   - condition: template
     value_template: >-
       {% set status_state = states(state_sensor) if state_sensor != 'none' else 'unknown' %}
       {{ status_state not in ['washing', 'returning_to_wash', 'drying'] }}
 
-action:
+actions:
   # Notify if required helper entities are missing
   - if:
       - condition: template
