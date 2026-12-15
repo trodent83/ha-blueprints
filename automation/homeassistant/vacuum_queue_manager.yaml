@@ -39,6 +39,13 @@ blueprint:
       default: ""
       selector:
         text: {}
+    last_skipped_rooms_helper:
+      name: Last Skipped Rooms Helper
+      description: "Optional input_text entity to record room names skipped during cleaning for retry visibility."
+      default: ""
+      selector:
+        entity:
+          domain: input_text
 
 mode: queued
 max: 10
@@ -48,6 +55,7 @@ variables:
   vacuum_ent: !input vacuum_entity
   vacuum_name_input: !input vacuum_name
   notification_script: !input notification_script
+  last_skipped_helper: !input last_skipped_rooms_helper
   dev_id: "{{ device_id(vacuum_ent) }}"
   
   # Derive identifiable robot name for announcements
@@ -73,7 +81,7 @@ variables:
   queue_text_helper: "{{ dev_entities | select('match', '^input_text\\..*_rooms_to_clean$') | first | default('none') }}"
   currently_cleaned_helper: "{{ dev_entities | select('match', '^input_number\\..*_currently_cleaned$') | first | default('none') }}"
   corridor_rooms_input: !input corridor_rooms
-  state_sensor: "{{ dev_entities | select('match', '^sensor\\..*_state$') | first | default('none') }}"
+  state_sensor: "{{ dev_entities | select('match', '^sensor\\..*robot_state$') | first | default('none') }}"
 
 # 1. TRIGGER: Specifically watching for undocking and segment transitions
 triggers:
@@ -121,8 +129,20 @@ actions:
         {% else %}
           []
         {% endif %}
+      is_undocking: "{{ trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state == 'docked' }}"
       # Get the segment currently being cleaned from the vacuum attributes
       active_segment: "{{ state_attr(vacuum_ent, 'current_segment') | int(0) }}"
+
+  # Clear previous skipped rooms display helper when undocking to start a fresh run
+  - if:
+      - condition: template
+        value_template: "{{ is_undocking and last_skipped_helper != '' }}"
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ last_skipped_helper }}"
+        data:
+          value: ""
 
   # Stop execution if vacuum is docked or returning (queue resets are handled by vacuum_reset.yaml)
   - if:
@@ -147,10 +167,12 @@ actions:
 
   # Update the queue and tracking helpers based on the active segment
   - choose:
-      # Case 1: Robot is in the expected next room (highest priority)
+      # Case 1: Robot is in the expected next room (only once actively moving/navigating, or initial segment pop)
       - conditions:
           - condition: template
-            value_template: "{{ active_segment == current_queue[0] }}"
+            value_template: >-
+              {% set undock = is_undocking if is_undocking is defined else (trigger is defined and trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state == 'docked') %}
+              {{ (not undock or active_segment > 0) and active_segment == current_queue[0] }}
         sequence:
           # Update the currently cleaned room helper with the active segment ID
           - action: input_number.set_value
@@ -170,7 +192,7 @@ actions:
           - condition: template
             value_template: >-
               {% set c_raw = (corridor_rooms_input | default('', true) | string) | replace('[', '') | replace(']', '') | replace(' ', '') %}
-              {% set corridor_list = c_raw.split(',') | map('int', 0) | select('gt', 0) | list if c_raw != '' else [] %}
+              {% set corridor_list = parsed_corridor_rooms if parsed_corridor_rooms is defined else (c_raw.split(',') | map('int', 0) | select('gt', 0) | list if c_raw != '' else []) %}
               {% set non_corridor = current_queue | map('int') | reject('in', corridor_list) | list %}
               {{ active_segment in corridor_list and non_corridor | length > 0 }}
         sequence:
@@ -180,15 +202,15 @@ actions:
       - conditions:
           - condition: template
             value_template: >-
-              {% set is_undocking = trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state == 'docked' %}
-              {{ not is_undocking and active_segment in current_queue }}
+              {% set undock = is_undocking if is_undocking is defined else (trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state == 'docked') %}
+              {{ not undock and active_segment in current_queue }}
         sequence:
           # Calculate skipped rooms (excluding corridor pass-through nodes) and notify if target script is configured
           - variables:
               skipped_rooms: >-
                 {%- set end_index = current_queue.index(active_segment) -%}
                 {%- set c_raw = (corridor_rooms_input | default('', true) | string) | replace('[', '') | replace(']', '') | replace(' ', '') -%}
-                {%- set corridor_list = c_raw.split(',') | map('int', 0) | select('gt', 0) | list if c_raw != '' else [] -%}
+                {%- set corridor_list = parsed_corridor_rooms if parsed_corridor_rooms is defined else (c_raw.split(',') | map('int', 0) | select('gt', 0) | list if c_raw != '' else []) -%}
                 {%- set skipped_ids = current_queue[0:end_index] | map('int') | reject('in', corridor_list) | list -%}
                 {%- set rooms_dict = state_attr(vacuum_ent, 'rooms') -%}
                 {%- set ns = namespace(all_rooms=[]) -%}
@@ -198,6 +220,15 @@ actions:
                   {%- endfor -%}
                 {%- endif -%}
                 {{ ns.all_rooms | selectattr('id', 'in', skipped_ids) | map(attribute='name') | list }}
+          - if:
+              - condition: template
+                value_template: "{{ last_skipped_helper != '' and skipped_rooms | length > 0 }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ last_skipped_helper }}"
+                data:
+                  value: "{{ (skipped_rooms | join(', '))[:255] }}"
           - if:
               - condition: template
                 value_template: "{{ notification_script != '' and skipped_rooms | length > 0 }}"
@@ -223,7 +254,7 @@ actions:
               value: >-
                 {%- set end_index = current_queue.index(active_segment) -%}
                 {%- set c_raw = (corridor_rooms_input | default('', true) | string) | replace('[', '') | replace(']', '') | replace(' ', '') -%}
-                {%- set corridor_list = c_raw.split(',') | map('int', 0) | select('gt', 0) | list if c_raw != '' else [] -%}
+                {%- set corridor_list = parsed_corridor_rooms if parsed_corridor_rooms is defined else (c_raw.split(',') | map('int', 0) | select('gt', 0) | list if c_raw != '' else []) -%}
                 {%- set preserved_corridors = current_queue[0:end_index] | map('int') | select('in', corridor_list) | list -%}
                 {%- set remaining = preserved_corridors + current_queue[end_index + 1:] -%}
                 [{{ remaining | join(',') }}]

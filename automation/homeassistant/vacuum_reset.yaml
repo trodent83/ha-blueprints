@@ -54,6 +54,13 @@ blueprint:
       default: ""
       selector:
         text: {}
+    last_skipped_rooms_helper:
+      name: Last Skipped Rooms Helper
+      description: "Optional input_text entity to record room names skipped during the run (cleared if no rooms were skipped)."
+      default: ""
+      selector:
+        entity:
+          domain: input_text
 
 mode: single
 
@@ -78,6 +85,7 @@ variables:
   notification_script: !input notification_script
   consumable_script: !input consumable_check_script
   corridor_rooms_input: !input corridor_rooms
+  last_skipped_helper: !input last_skipped_rooms_helper
   dev_id: "{{ device_id(vacuum_ent) }}"
   # Extract the MAC address from attributes to match the dismissal ID format
   mac_addr: "{{ state_attr(vacuum_ent, 'mac_address') }}"
@@ -135,6 +143,17 @@ variables:
     {{ ns.all_rooms | selectattr('id', 'in', skipped_ids) | map(attribute='name') | list }}
 
 actions:
+  # Persist skipped rooms for dashboard visibility/retry if configured
+  - if:
+      - condition: template
+        value_template: "{{ last_skipped_helper != '' and (skipped_rooms | length > 0) }}"
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ last_skipped_helper }}"
+        data:
+          value: "{{ (skipped_rooms | join(', '))[:255] }}"
+
   # Reset the rooms to clean helper to empty the queue
   - if:
       - condition: template

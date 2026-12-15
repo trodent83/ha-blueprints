@@ -66,9 +66,24 @@ blueprint:
             - "Mop"
             - "Vacuum and Mop"
             - "Deep Clean"
+    skip_on_holiday:
+      name: Skip When Holiday Mode Is Active
+      description: "If enabled, skips scheduled calendar cleaning while Holiday Mode is 'on'."
+      default: false
+      selector:
+        boolean: {}
+    holiday_helper:
+      name: Holiday Mode Helper
+      description: "Input boolean representing Holiday Mode."
+      default: input_boolean.eg_holiday_marker
+      selector:
+        entity:
+          domain: input_boolean
 
 variables:
   vacuum_ent: !input vacuum_entity
+  skip_on_holiday: !input skip_on_holiday
+  holiday_helper: !input holiday_helper
   dev_id: "{{ device_id(vacuum_ent) }}"
   # Find all entities belonging to the same device OR sharing any label with the vacuum entity.
   # This dynamic discovery reduces the number of blueprint inputs/variables the user must configure.
@@ -89,8 +104,12 @@ triggers:
 
 conditions:
   # Only continue if the calendar event title contains our search term (case-insensitive)
+  # and Holiday Mode skip is not active
   - condition: template
-    value_template: "{{ (summary_filter | trim | lower) in (trigger.calendar_event.summary | lower) }}"
+    value_template: >-
+      {% set summary = (trigger.calendar_event.summary | default('', true)) | string | lower %}
+      {% set holiday_blocked = (skip_on_holiday | default(false, true)) and is_state(holiday_helper, 'on') %}
+      {{ (not holiday_blocked) and (summary_filter | trim | lower) in summary }}
 
 actions:
   # Calls a helper script to check if a specific task exists on the To-Do list
@@ -101,15 +120,15 @@ actions:
       target_list: !input todo_list
     response_variable: robot_task_check
 
-  # Only proceed if the maintenance task was not found
+  # Only proceed if the maintenance task was not found and cleaning sequence is non-empty (when provided)
   - if:
       - condition: template
-        value_template: "{{ not robot_task_check.exists }}"
+        value_template: "{{ (not robot_task_check.exists) and (cleaning_sequence is not defined or (cleaning_sequence | length > 0)) }}"
     then:
       # Populate the rooms_to_clean helper with the vacuum's cleaning sequence
       - if:
           - condition: template
-            value_template: "{{ queue_text_helper != 'none' and cleaning_sequence is not none }}"
+            value_template: "{{ queue_text_helper != 'none' }}"
         then:
           - action: input_text.set_value
             target:

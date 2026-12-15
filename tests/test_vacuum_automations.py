@@ -1107,6 +1107,34 @@ class TestBlueprintSchemasAndSyntax(unittest.TestCase):
 
         self.assertGreaterEqual(template_count, 150, f"Expected 150+ templates compiled, found {template_count}")
 
+    def test_vacuum_abort_resets_currently_cleaned_helper(self):
+        with open("ha-blueprints/script/homeassistant/vacuum_abort.yaml", "r", encoding="utf-8") as f:
+            abort_bp = yaml.safe_load(f)
+        seq = abort_bp["sequence"]
+        self.assertIn("currently_cleaned_helper", seq[1]["variables"])
+        raw = yaml.dump(abort_bp)
+        self.assertIn("input_number.set_value", raw)
+        self.assertIn("currently_cleaned_helper", raw)
+
+    def test_vacuum_calendar_cleaning_holiday_and_empty_sequence_guards(self):
+        with open("ha-blueprints/automation/homeassistant/vacuum_calendar_cleaning.yaml", "r", encoding="utf-8") as f:
+            cal_bp = yaml.safe_load(f)
+        self.assertIn("skip_on_holiday", cal_bp["blueprint"]["input"])
+        self.assertIn("holiday_helper", cal_bp["blueprint"]["input"])
+        conds = yaml.dump(cal_bp["conditions"])
+        self.assertIn("skip_on_holiday", conds)
+        self.assertIn("holiday_helper", conds)
+        raw_actions = yaml.dump(cal_bp["actions"])
+        self.assertIn("cleaning_sequence | length > 0", raw_actions)
+
+    def test_robot_vacuum_offline_guard_and_sweeping_fallback(self):
+        with open("ha-blueprints/script/homeassistant/robot_vacuum.yaml", "r", encoding="utf-8") as f:
+            rv_bp = yaml.safe_load(f)
+        raw = yaml.dump(rv_bp)
+        self.assertIn("unavailable", raw)
+        self.assertIn("unknown", raw)
+        self.assertIn("sweeping", raw)
+
 
 if __name__ == "__main__":
     unittest.main()

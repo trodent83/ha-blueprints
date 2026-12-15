@@ -9,6 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Added
+- **Expanded Python Test Coverage (`tests/test_vgn_sync_and_alerts.py`, `tests/test_safety_and_climate.py`, `tests/test_vacuum_automations.py`)**: Expanded total Python test suite to `51` passing unit/regression tests covering VGN sync/alerts/overrides, X-Sense 17-device (85-entity) health & emergency safety, door combined states, radiator timer math, appliance ETA sensors, dehumidifier clamping, and vacuum blueprint guards.
+
+### Changed
+- **Vacuum Blueprint Edge-Case Hardening (`vacuum_abort.yaml`, `vacuum_calendar_cleaning.yaml`, `vacuum_queue_manager.yaml`, `vacuum_reset.yaml`, `robot_vacuum.yaml`)**:
+  - `vacuum_abort.yaml`: Resets `currently_cleaned_helper` (`0`) alongside clearing the room queue (`"[]"`).
+  - `vacuum_calendar_cleaning.yaml`: Added `skip_on_holiday` + `holiday_helper` inputs, safe `summary | default('')`, and empty `cleaning_sequence` guard.
+  - `vacuum_queue_manager.yaml` & `vacuum_reset.yaml`: Narrowed `state_sensor` regex (`^sensor\..*robot_state$`), guarded Case 1 with `trigger is defined`/undocking, reused `parsed_corridor_rooms`, and added optional `last_skipped_rooms_helper` persistence.
+  - `robot_vacuum.yaml`: Added offline `vacuum_ent` stop guard and safe `'sweeping'` fallback.
+
 - **Consumable Check Script Blueprint (`vacuum_check_consumables.yaml`):** New script blueprint that checks if any of the 5 vacuum consumables (main brush, side brush, filter, sensors, wheels) are under 10% life and creates task reminders on a Home Assistant To-Do list.
 - **Vacuum Abort Script Blueprint (`vacuum_abort.yaml`):** New script blueprint that clears the rooms queue helper dynamically and returns the vacuum robot to its base.
 - **Vacuum Toggle Pause Script Blueprint (`vacuum_toggle_pause.yaml`):** New script blueprint that toggles between playing and paused/error states for a vacuum robot.
