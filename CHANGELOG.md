@@ -6,6 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Expanded Python Test Coverage (`tests/test_vgn_sync_and_alerts.py`, `tests/test_safety_and_climate.py`, `tests/test_vacuum_automations.py`)**: Expanded total Python test suite to `51` passing unit/regression tests covering VGN sync/alerts/overrides, X-Sense 17-device (85-entity) health & emergency safety, door combined states, radiator timer math, appliance ETA sensors, dehumidifier clamping, and vacuum blueprint guards.
+
+### Changed
+- **Vacuum Blueprint Edge-Case Hardening (`vacuum_abort.yaml`, `vacuum_calendar_cleaning.yaml`, `vacuum_queue_manager.yaml`, `vacuum_reset.yaml`, `robot_vacuum.yaml`)**:
+  - `vacuum_abort.yaml`: Resets `currently_cleaned_helper` (`0`) alongside clearing the room queue (`"[]"`).
+  - `vacuum_calendar_cleaning.yaml`: Added `skip_on_holiday` + `holiday_helper` inputs, safe `summary | default('')`, and empty `cleaning_sequence` guard.
+  - `vacuum_queue_manager.yaml` & `vacuum_reset.yaml`: Narrowed `state_sensor` regex (`^sensor\..*robot_state$`), guarded Case 1 with `trigger is defined`/undocking, reused `parsed_corridor_rooms`, and added optional `last_skipped_rooms_helper` persistence.
+  - `robot_vacuum.yaml`: Added offline `vacuum_ent` stop guard and safe `'sweeping'` fallback.
+
+- **Consumable Check Script Blueprint (`vacuum_check_consumables.yaml`):** New script blueprint that checks if any of the 5 vacuum consumables (main brush, side brush, filter, sensors, wheels) are under 10% life and creates task reminders on a Home Assistant To-Do list.
+- **Vacuum Abort Script Blueprint (`vacuum_abort.yaml`):** New script blueprint that clears the rooms queue helper dynamically and returns the vacuum robot to its base.
+- **Vacuum Toggle Pause Script Blueprint (`vacuum_toggle_pause.yaml`):** New script blueprint that toggles between playing and paused/error states for a vacuum robot.
+- **Automated Blueprint Test Suite (`tests/test_vacuum_automations.py`):** Added comprehensive 37-scenario unit test suite using `NativeEnvironment` verifying:
+  - Vacuum Reset & Queue Manager (room skipping, corridor pass-through, priority ordering, Case 3 jump-aheads with corridor preservation, undocking/mop-washing guards, restart protection, multi-map room resolution, regex discovery, TTS synthesis).
+  - Calendar Cleaning Blueprint (case-insensitive summary matching, `ignored_rooms` exclusion, null sequence defaulting, To-Do maintenance task gate, JSON queue formatting).
+  - Vacuum Scripts (missing helper discovery alerts, CleanGenius & cleaning mode branching, room selector rejection, queue parsing/empty guard, consumable threshold triggers & defaulting, abort queue clearing, toggle pause routing).
+  - Schema & Jinja Syntax Compiler (schema validation and compilation of 103+ Jinja templates across all 7 blueprints, plus compilation of 173+ templates across all 92 `ha-scripts/` files).
+
+### Changed
+- **Vacuum Blueprint Runtime Reliability Fixes (`vacuum_reset.yaml`, `vacuum_queue_manager.yaml`, `tests/test_vacuum_automations.py`):**
+  - Added missing `notification_script: !input notification_script` variable binding in both `vacuum_reset.yaml` and `vacuum_queue_manager.yaml` (resolves `UndefinedError` on TTS notification checks), plus a unit test schema assertion covering both blueprints.
+  - Changed `vacuum_queue_manager.yaml` from `mode: single` to `mode: queued` (`max: 10`) to avoid dropping rapid undocking/segment transition triggers.
+- **Home Assistant 2026.11 Automation & Blueprint Alignment (`vacuum_calendar_cleaning.yaml`, `vacuum_queue_manager.yaml`, `vacuum_reset.yaml`, `tests/test_vacuum_automations.py`):**
+  - Migrated top-level blueprint keys to modern plural syntax (`triggers:`, `conditions:`, `actions:`) across automation blueprints and updated unit test schema references accordingly.
+  - Added trigger-level `not_from: ["unavailable", "unknown", "idle"]` state guard on `vacuum_reset.yaml` to complement its template condition against spurious reload/restart transitions.
+  - Updated `robot_name` variable resolution in `vacuum_queue_manager.yaml` and `vacuum_reset.yaml` to prefer the Home Assistant 2026.11 `entity_name()` Jinja helper (guarded by `entity_name is defined`) with `friendly_name` fallback.
+- **Queue Manager Automation Blueprint (`vacuum_queue_manager.yaml`):**
+  - Re-ordered choose cases so that **Expected Next Room** is evaluated first with highest priority before the corridor pass-through check, ensuring corridors at the head of the queue are cleanly processed and popped.
+  - Made corridor room parsing type-safe and resilient against string/integer type mismatches in Jinja filtering.
+- **Reset & Notify Automation Blueprint (`vacuum_reset.yaml`):**
+  - Resolved `TypeError` in `reject('in', parsed_corridor_rooms)` by evaluating corridor IDs as native integers in local template scope with strict whitespace stripping, ensuring configured corridor rooms (e.g. `[4, 6]`) are never falsely announced as skipped upon dock return.
+
+### Fixed
+- **Reset & Notify Automation Blueprint (`vacuum_reset.yaml`):** Fixed false-positive "could not clean corridor" speech announcement when the upstairs robot encounters closed doors in secondary bedrooms and living room.
+- **Queue Manager Automation Blueprint (`vacuum_queue_manager.yaml`):** Fixed pass-through trap where the queue manager stopped all updates whenever non-corridor rooms remained queued, preventing legitimate cleaning of corridor rooms.
+
+## [1.1.3] - 2026-06-29
+
+
+### Changed
+- **Reset & Notify Automation (`vacuum_reset.yaml`):** Added logic to resolve any remaining rooms in the queue as skipped prior to resetting the queue helper. Included the list of skipped rooms dynamically within the final vocal dock completion announcement.
+- **Queue Manager Automation (`vacuum_queue_manager.yaml`):** Removed redundant premature ending handler and triggers to prevent race conditions and overlapping verbal announcements. De-duplicated queue clearing and delegate final announcements entirely to `vacuum_reset.yaml`.
+
 ## [1.1.2] - 2026-06-26
 
 ### Changed

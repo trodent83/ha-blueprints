@@ -58,19 +58,23 @@ sequence:
         {% if cleaning_mode_select == 'none' %}{% set ns.missing = ns.missing + ['Cleaning Mode Select (_cleaning_mode)'] %}{% endif %}
         {{ ns.missing | join(', ') }}
 
-  # Stop execution and notify the user if any required helpers are missing
+  # Stop execution and notify the user if any required helpers are missing or vacuum is offline
   - if:
       - condition: template
-        value_template: "{{ missing_entities | length > 0 }}"
+        value_template: "{{ missing_entities | length > 0 or (vacuum_ent is defined and states(vacuum_ent) in ['unavailable', 'unknown']) }}"
     then:
       - action: persistent_notification.create
         data:
-          title: "Vacuum Script Error - Detailed Debug Info"
-          message: |
+          title: "{{ 'Vacuum Script Error - Offline' if (missing_entities | length == 0) else 'Vacuum Script Error - Detailed Debug Info' }}"
+          message: >-
+            {% if missing_entities | length > 0 %}
             Discovery failed for: {{ missing_entities }}
             ---
             Ensure helpers match naming convention (*_rooms_to_clean, *_cleaning_type, *_cleangenius, *_cleaning_mode) and are labeled correctly.
-      - stop: "Required entities missing"
+            {% else %}
+            Cannot start cleaning because {{ vacuum_ent }} is currently {{ states(vacuum_ent) }}.
+            {% endif %}
+      - stop: "Required entities missing or vacuum offline"
 
   # Parse the room queue string from the helper text state
   - variables:
@@ -91,7 +95,7 @@ sequence:
   - choose:
       - conditions:
           - condition: template
-            value_template: "{{ states(clean_type_select) | lower == 'vacuum and mop' }}"
+            value_template: "{{ states(clean_type_select) | string | lower | trim == 'vacuum and mop' }}"
         sequence:
           - action: select.select_option
             target:
@@ -100,7 +104,7 @@ sequence:
               option: routine_cleaning
       - conditions:
           - condition: template
-            value_template: "{{ states(clean_type_select) | lower == 'deep clean' }}"
+            value_template: "{{ states(clean_type_select) | string | lower | trim == 'deep clean' }}"
         sequence:
           - action: select.select_option
             target:
@@ -117,7 +121,7 @@ sequence:
         target:
           entity_id: "{{ cleaning_mode_select }}"
         data:
-          option: "{{ 'sweeping' if states(clean_type_select) | lower == 'vacuum' else 'mopping' }}"
+          option: "{{ 'mopping' if (states(clean_type_select) | string | lower | trim == 'mop') else 'sweeping' }}"
 
   - delay: "00:00:01"
 

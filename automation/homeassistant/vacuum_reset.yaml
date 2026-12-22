@@ -35,6 +35,32 @@ blueprint:
       selector:
         entity:
           domain: script
+    vacuum_name:
+      name: Vacuum Name
+      description: "Custom name or floor location of the vacuum robot used in announcements (e.g. 'Ground Floor vacuum' or 'First Floor vacuum'). If empty, falls back to the vacuum entity's friendly name."
+      default: ""
+      selector:
+        text: {}
+    consumable_check_script:
+      name: Consumable Check Script
+      description: "Optional script to run when the cleaning cycle completes to check and report low consumables."
+      default: ""
+      selector:
+        entity:
+          domain: script
+    corridor_rooms:
+      name: Corridor / Multi-Access Rooms
+      description: "Optional comma-separated list of room IDs that act as corridors or multi-access transit nodes. If specified, these will not be falsely announced as skipped rooms."
+      default: ""
+      selector:
+        text: {}
+    last_skipped_rooms_helper:
+      name: Last Skipped Rooms Helper
+      description: "Optional input_text entity to record room names skipped during the run (cleared if no rooms were skipped)."
+      default: ""
+      selector:
+        entity:
+          domain: input_text
 
 mode: single
 
@@ -43,12 +69,38 @@ triggers:
   - trigger: state
     entity_id: !input task_status_sensor
     to: "completed"
+    not_from:
+      - "unavailable"
+      - "unknown"
+      - "idle"
+
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.from_state is not none and trigger.from_state.state not in ['unavailable', 'unknown', 'idle'] }}
 
 variables:
   vacuum_ent: !input vacuum_entity 
+  vacuum_name_input: !input vacuum_name
+  notification_script: !input notification_script
+  consumable_script: !input consumable_check_script
+  corridor_rooms_input: !input corridor_rooms
+  last_skipped_helper: !input last_skipped_rooms_helper
   dev_id: "{{ device_id(vacuum_ent) }}"
   # Extract the MAC address from attributes to match the dismissal ID format
   mac_addr: "{{ state_attr(vacuum_ent, 'mac_address') }}"
+  
+  # Derive identifiable robot name for announcements
+  robot_name: >-
+    {% if vacuum_name_input | trim != '' %}
+      {{ vacuum_name_input | trim }}
+    {% elif entity_name is defined and entity_name(vacuum_ent) %}
+      {{ entity_name(vacuum_ent) }}
+    {% elif state_attr(vacuum_ent, 'friendly_name') %}
+      {{ state_attr(vacuum_ent, 'friendly_name') }}
+    {% else %}
+      robot vacuum
+    {% endif %}
   
   # Find helper entities associated with the device dynamically via labels or device ID.
   # This dynamic discovery reduces the number of blueprint inputs/variables the user must configure.
@@ -60,9 +112,48 @@ variables:
   queue_text_helper: "{{ dev_entities | select('match', '^input_text\\..*_rooms_to_clean$') | first | default('none') }}"
   currently_cleaned_helper: "{{ dev_entities | select('match', '^input_number\\..*_currently_cleaned$') | first | default('none') }}"
   cleaning_type_helper: "{{ dev_entities | select('match', '^input_select\\..*_cleaning_type$') | first | default('none') }}"
-  is_vacuum_only: "{{ cleaning_type_helper != 'none' and is_state(cleaning_type_helper, 'Vacuum') }}"
+  is_vacuum_only: "{{ cleaning_type_helper != 'none' and states(cleaning_type_helper) | lower == 'vacuum' }}"
 
-action:
+  parsed_corridor_rooms: >-
+    {%- set val = corridor_rooms_input | default('', true) | string -%}
+    {%- if val not in ['unknown', 'unavailable', '', '[]', 'none'] -%}
+      {%- set raw = val | replace('[', '') | replace(']', '') | replace(' ', '') -%}
+      {{ raw.split(',') | map('int', 0) | select('gt', 0) | list }}
+    {%- else -%}
+      []
+    {%- endif -%}
+
+  # Compute skipped rooms dynamically from the remaining items in queue_text_helper before resetting it
+  skipped_rooms: >-
+    {%- set val = states(queue_text_helper) if queue_text_helper != 'none' else '[]' -%}
+    {%- set c_raw = (corridor_rooms_input | default('', true) | string) | replace('[', '') | replace(']', '') | replace(' ', '') -%}
+    {%- set corridor_list = c_raw.split(',') | map('int', 0) | select('gt', 0) | list if c_raw != '' else [] -%}
+    {%- set skipped_ids = [] -%}
+    {%- if val not in ['unknown', 'unavailable', '', '[]'] -%}
+      {%- set raw = val | replace('[', '') | replace(']', '') | replace(' ', '') -%}
+      {%- set skipped_ids = raw.split(',') | map('int', 0) | select('gt', 0) | reject('in', corridor_list) | list -%}
+    {%- endif -%}
+    {%- set rooms_dict = state_attr(vacuum_ent, 'rooms') -%}
+    {%- set ns = namespace(all_rooms=[]) -%}
+    {%- if rooms_dict -%}
+      {%- for map, rooms in rooms_dict.items() -%}
+        {%- set ns.all_rooms = ns.all_rooms + rooms -%}
+      {%- endfor -%}
+    {%- endif -%}
+    {{ ns.all_rooms | selectattr('id', 'in', skipped_ids) | map(attribute='name') | list }}
+
+actions:
+  # Persist skipped rooms for dashboard visibility/retry if configured
+  - if:
+      - condition: template
+        value_template: "{{ last_skipped_helper != '' and (skipped_rooms | length > 0) }}"
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ last_skipped_helper }}"
+        data:
+          value: "{{ (skipped_rooms | join(', '))[:255] }}"
+
   # Reset the rooms to clean helper to empty the queue
   - if:
       - condition: template
@@ -94,6 +185,7 @@ action:
         data:
           heading: !input todo_title
           body: Replace water and clean the robot
+          target_list: !input todo_list
 
   # Run the custom notification script to alert the user if configured
   - if:
@@ -106,8 +198,22 @@ action:
         data:
           variables:
             message: >-
-              {% if is_vacuum_only %}
-                The vacuum has finished cleaning and is back at its dock.
-              {% else %}
-                The vacuum has finished cleaning and is back at its dock. Whenever you have a moment, please remember to clean the robot and replace the water.
+              {% set name_prefix = robot_name if robot_name.lower().startswith(('the ', 'a ')) else ('The ' ~ robot_name) %}
+              {% set skipped_str = "" %}
+              {% if skipped_rooms | length > 0 %}
+                {% set skipped_str = ", but skipped some rooms: " ~ skipped_rooms | join(', ') %}
               {% endif %}
+              {% if is_vacuum_only %}
+                {{ name_prefix }} has finished cleaning and is back at its dock{{ skipped_str }}.
+              {% else %}
+                {{ name_prefix }} has finished cleaning and is back at its dock{{ skipped_str }}. Whenever you have a moment, please remember to clean the robot and replace the water.
+              {% endif %}
+
+  # Run the consumable check script if configured
+  - if:
+      - condition: template
+        value_template: "{{ consumable_script != '' }}"
+    then:
+      - action: script.turn_on
+        target:
+          entity_id: "{{ consumable_script }}"
