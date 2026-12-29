@@ -661,6 +661,55 @@ class TestPhase5Modernization(unittest.TestCase):
             self.assertIn("custom:timer-card-feature", cleaner_raw)
             self.assertGreaterEqual(cleaner_raw.count("vacuum_details_popup.yaml"), 2)
 
+    def test_appliance_finished_ago_and_damp_warning_persist_on_power_off(self):
+        with open("ha-scripts/helpers/appliance_eta.yaml", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        sensors = {s["default_entity_id"]: s for s in data["template"][0]["sensor"]}
+        bs = data["template"][1]["binary_sensor"][0]
+        now_dt = datetime(2026, 12, 29, 14, 15, 0, tzinfo=timezone.utc)
+
+        for st in ("finished", "power_off", "off", "idle", "standby"):
+            ctx_w = _ha_ctx({
+                "sensor.front_load_washer_current_status": st,
+                "input_text.washer_finished_time": "13:00",
+            }, now_dt)
+            self.assertTrue(_is_ha_truthy(self.env.from_string(sensors["sensor.washer_finished_ago"]["availability"]).render(ctx_w)))
+            self.assertEqual(str(self.env.from_string(sensors["sensor.washer_finished_ago"]["state"]).render(ctx_w)).strip(), "13:00 · 1h 15m ago")
+            self.assertTrue(_is_ha_truthy(self.env.from_string(bs["state"]).render(ctx_w)))
+
+            ctx_d = _ha_ctx({
+                "sensor.dryer_current_status": st,
+                "input_text.dryer_finished_time": "13:45",
+            }, now_dt)
+            self.assertTrue(_is_ha_truthy(self.env.from_string(sensors["sensor.dryer_finished_ago"]["availability"]).render(ctx_d)))
+            self.assertEqual(str(self.env.from_string(sensors["sensor.dryer_finished_ago"]["state"]).render(ctx_d)).strip(), "13:45 · 30m ago")
+
+        # When cleared (midnight reset or cycle start), sensors must become unavailable and damp warning false
+        ctx_empty = _ha_ctx({
+            "sensor.front_load_washer_current_status": "power_off",
+            "input_text.washer_finished_time": "",
+            "sensor.dryer_current_status": "power_off",
+            "input_text.dryer_finished_time": "",
+        }, now_dt)
+        self.assertFalse(_is_ha_truthy(self.env.from_string(sensors["sensor.washer_finished_ago"]["availability"]).render(ctx_empty)))
+        self.assertFalse(_is_ha_truthy(self.env.from_string(sensors["sensor.dryer_finished_ago"]["availability"]).render(ctx_empty)))
+        self.assertFalse(_is_ha_truthy(self.env.from_string(bs["state"]).render(ctx_empty)))
+
+    def test_bus_view_mode_helper_and_midnight_cleanup(self):
+        with open("ha-scripts/helpers/bus_view_mode.yaml", encoding="utf-8") as f:
+            raw = f.read()
+        self.assertNotIn("initial:", raw)
+        data = yaml.safe_load(raw)
+        for key in ("eg_bus_direction", "og1_bus_direction", "og2_bus_direction"):
+            self.assertIn(key, data["input_select"])
+            self.assertEqual(data["input_select"][key]["options"], ["To Amberg", "To Home"])
+
+        with open("ha-scripts/automations/system_midnight_cleanup.yaml", encoding="utf-8") as f:
+            mc_raw = f.read()
+        self.assertIn("input_text.washer_finished_time", mc_raw)
+        self.assertIn("input_text.dryer_finished_time", mc_raw)
+        self.assertIn("input_text.set_value", mc_raw)
+
 
 if __name__ == "__main__":
     unittest.main()
