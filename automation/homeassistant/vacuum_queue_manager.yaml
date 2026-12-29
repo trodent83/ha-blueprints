@@ -46,6 +46,12 @@ blueprint:
       selector:
         entity:
           domain: input_text
+    notification_floors:
+      name: Notification Target Floors
+      description: "Optional target floor(s) passed to script.announce_message (e.g. 'eg', 'og1', or 'all')."
+      default: "all"
+      selector:
+        text: {}
 
 mode: queued
 max: 10
@@ -56,6 +62,7 @@ variables:
   vacuum_name_input: !input vacuum_name
   notification_script: !input notification_script
   last_skipped_helper: !input last_skipped_rooms_helper
+  notify_floors: !input notification_floors
   dev_id: "{{ device_id(vacuum_ent) }}"
   
   # Derive identifiable robot name for announcements
@@ -238,6 +245,7 @@ actions:
                   entity_id: !input notification_script
                 data:
                   variables:
+                    floors: "{{ notify_floors | default('all', true) }}"
                     message: >-
                       {% set name_prefix = robot_name if robot_name.lower().startswith(('the ', 'a ')) else ('the ' ~ robot_name) %}
                       Just so you know, {{ name_prefix }} skipped these rooms: {{ skipped_rooms | join(', ') }}.

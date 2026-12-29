@@ -1,0 +1,206 @@
+blueprint:
+  name: Tablet - Kiosk Nightly & Startup Maintenance
+  description: >-
+    Performs safe tiered maintenance for a Fully Kiosk wall tablet:
+    daily soft start-URL reload, weekly (or low-memory) cache clear + browser restart,
+    post-HA-startup reload, foreground recovery, emergency-alarm gating, and screensaver restoration.
+    Never triggers a full Android device reboot.
+  domain: automation
+  input:
+    load_start_url_button:
+      name: Load Start URL Button
+      selector:
+        entity:
+          domain: button
+    clear_cache_button:
+      name: Clear Browser Cache Button
+      selector:
+        entity:
+          domain: button
+    restart_browser_button:
+      name: Restart Browser Button
+      selector:
+        entity:
+          domain: button
+    bring_to_foreground_button:
+      name: Bring to Foreground Button (Optional)
+      default: ""
+      selector:
+        entity:
+          domain: button
+    foreground_app_sensor:
+      name: Foreground App Sensor (Optional)
+      default: ""
+      selector:
+        entity:
+          domain: sensor
+    free_memory_sensor:
+      name: Free Memory Sensor (Optional)
+      default: ""
+      selector:
+        entity:
+          domain: sensor
+    screensaver_switch:
+      name: Screensaver Switch (Optional)
+      default: ""
+      selector:
+        entity:
+          domain: switch
+    safety_sensor:
+      name: Safety Summary Sensor (Alarm Gate)
+      default: sensor.xsense_safety_issues
+      selector:
+        entity:
+          domain: sensor
+    maintenance_time:
+      name: Nightly Maintenance Time
+      default: "03:30:00"
+      selector:
+        time: {}
+    deep_clean_weekday:
+      name: Weekly Deep-Clean Day (Cache Clear + Browser Restart)
+      default: sun
+      selector:
+        select:
+          options:
+            - label: Monday
+              value: mon
+            - label: Tuesday
+              value: tue
+            - label: Wednesday
+              value: wed
+            - label: Thursday
+              value: thu
+            - label: Friday
+              value: fri
+            - label: Saturday
+              value: sat
+            - label: Sunday
+              value: sun
+    low_memory_threshold_mb:
+      name: Low Free-Memory Threshold (Trigger Early Deep Clean)
+      default: 600
+      selector:
+        number:
+          min: 100
+          max: 2000
+          unit_of_measurement: MB
+    reload_on_ha_start:
+      name: Reload Dashboard After Home Assistant Startup
+      default: true
+      selector:
+        boolean: {}
+    ha_start_delay_seconds:
+      name: Delay After Home Assistant Startup
+      default: 60
+      selector:
+        number:
+          min: 15
+          max: 300
+          unit_of_measurement: s
+    screensaver_restore_delay_seconds:
+      name: Delay Before Restoring Screensaver
+      default: 15
+      selector:
+        number:
+          min: 5
+          max: 60
+          unit_of_measurement: s
+
+triggers:
+  - trigger: time
+    at: !input maintenance_time
+    id: nightly
+  - trigger: homeassistant
+    event: start
+    id: ha_started
+
+actions:
+  - variables:
+      v_load_btn: !input load_start_url_button
+      v_cache_btn: !input clear_cache_button
+      v_restart_btn: !input restart_browser_button
+      v_fg_btn: !input bring_to_foreground_button
+      v_fg_sensor: !input foreground_app_sensor
+      v_mem_sensor: !input free_memory_sensor
+      v_ss_switch: !input screensaver_switch
+      v_safety_sensor: !input safety_sensor
+      v_deep_day: !input deep_clean_weekday
+      v_low_mem_mb: !input low_memory_threshold_mb
+      v_reload_on_start: !input reload_on_ha_start
+      was_screensaver_on: "{{ (v_ss_switch | string | length > 0) and is_state(v_ss_switch, 'on') }}"
+      today_weekday: "{{ ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'][now().weekday()] }}"
+      free_mem_mb: "{{ states(v_mem_sensor) | float(-1) if (v_mem_sensor | string | length > 0) else -1 }}"
+      is_low_memory: "{{ free_mem_mb >= 0 and free_mem_mb < (v_low_mem_mb | float(600)) }}"
+      needs_deep_clean: "{{ (today_weekday == (v_deep_day | string | lower)) or is_low_memory }}"
+      needs_foreground: "{{ (v_fg_btn | string | length > 0) and (v_fg_sensor | string | length > 0) and (states(v_fg_sensor) not in ['de.ozerov.fully', 'unavailable', 'unknown', 'none', '']) }}"
+      safety_clear: "{{ (v_safety_sensor | string | length == 0) or (state_attr(v_safety_sensor, 'severity') != 'alarm') }}"
+      tablet_online: "{{ states(v_load_btn) != 'unavailable' }}"
+
+  # Optional HA startup reload gate & settle delay
+  - if:
+      - condition: trigger
+        id: ha_started
+    then:
+      - condition: template
+        value_template: "{{ v_reload_on_start }}"
+      - delay:
+          seconds: !input ha_start_delay_seconds
+
+  # Live safety & reachability checks (re-evaluated after any startup delay)
+  - condition: template
+    value_template: "{{ (v_safety_sensor | string | length == 0) or (state_attr(v_safety_sensor, 'severity') != 'alarm') }}"
+  - condition: template
+    value_template: "{{ states(v_load_btn) != 'unavailable' }}"
+
+  # Bring Fully Kiosk back to the foreground if another app took focus
+  - if:
+      - condition: template
+        value_template: "{{ (v_fg_btn | string | length > 0) and (v_fg_sensor | string | length > 0) and (states(v_fg_sensor) not in ['de.ozerov.fully', 'unavailable', 'unknown', 'none', '']) }}"
+    then:
+      - action: button.press
+        target:
+          entity_id: "{{ v_fg_btn }}"
+        continue_on_error: true
+      - delay:
+          seconds: 3
+
+  # Tiered maintenance: weekly (or low-memory) cache clear + browser restart, else soft reload
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: nightly
+          - condition: template
+            value_template: "{{ needs_deep_clean }}"
+        sequence:
+          - action: button.press
+            target:
+              entity_id: "{{ v_cache_btn }}"
+            continue_on_error: true
+          - delay:
+              seconds: 3
+          - action: button.press
+            target:
+              entity_id: "{{ v_restart_btn }}"
+            continue_on_error: true
+    default:
+      - action: button.press
+        target:
+          entity_id: "{{ v_load_btn }}"
+        continue_on_error: true
+
+  # Re-enable screensaver if it was active before maintenance and no emergency alarm is active
+  - if:
+      - condition: template
+        value_template: "{{ was_screensaver_on }}"
+    then:
+      - delay:
+          seconds: !input screensaver_restore_delay_seconds
+      - condition: template
+        value_template: "{{ (v_safety_sensor | string | length == 0) or (state_attr(v_safety_sensor, 'severity') != 'alarm') }}"
+      - action: switch.turn_on
+        target:
+          entity_id: "{{ v_ss_switch }}"
+        continue_on_error: true
+
+mode: single

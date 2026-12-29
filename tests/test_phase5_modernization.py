@@ -1,0 +1,666 @@
+import ast
+from datetime import datetime, timedelta, timezone
+import re
+import unittest
+import yaml
+from jinja2.nativetypes import NativeEnvironment
+
+
+def _env():
+    env = NativeEnvironment()
+    env.tests["match"] = lambda val, pat: bool(re.match(pat, str(val)))
+    env.tests["search"] = lambda val, pat: bool(re.search(pat, str(val)))
+    return env
+
+
+def _ha_ctx(states_map=None, now_dt=None):
+    states_map = states_map or {}
+    now_dt = now_dt or datetime(2026, 12, 22, 8, 0, 0, tzinfo=timezone.utc)
+
+    def _today_at(hms):
+        h, m, s = [int(x) for x in str(hms).split(":")]
+        return now_dt.replace(hour=h, minute=m, second=s, microsecond=0)
+
+    def _as_ts(val, default=None):
+        if isinstance(val, datetime):
+            return val.timestamp()
+        try:
+            return datetime.fromisoformat(str(val).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return default
+
+    return {
+        "now": lambda: now_dt,
+        "today_at": _today_at,
+        "as_timestamp": _as_ts,
+        "states": lambda eid: states_map.get(eid, "unknown"),
+        "is_state": lambda eid, val: str(states_map.get(eid)) == str(val),
+    }
+
+
+def _is_ha_truthy(val):
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("true", "1", "yes", "on")
+
+
+class TestPhase5Modernization(unittest.TestCase):
+    def setUp(self):
+        self.env = _env()
+
+    def test_announce_message_multi_tablet_priority_matrix(self):
+        with open("ha-scripts/scripts/announce_message.yaml", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        seq = data["announce_message"]["sequence"]
+        repeat_vars = seq[1]["repeat"]["sequence"][0]["variables"]
+        eff_tpl = self.env.from_string(repeat_vars["effective_mode"])
+        speak_tpl = self.env.from_string(repeat_vars["should_speak"])
+
+        # Normal tablet receives routine
+        eff = str(eff_tpl.render(raw_mode="Auto", floor_quiet=False)).strip()
+        self.assertEqual(eff, "normal")
+        self.assertTrue(_is_ha_truthy(speak_tpl.render(in_targets=True, effective_priority="routine", legacy_activator_off=False, holiday_active=False, effective_mode=eff)))
+
+        # Auto Silent (Quiet Time) suppresses routine, PLAYS warning & emergency
+        eff_auto_silent = str(eff_tpl.render(raw_mode="Auto", floor_quiet=True)).strip()
+        self.assertEqual(eff_auto_silent, "silent")
+        self.assertFalse(_is_ha_truthy(speak_tpl.render(in_targets=True, effective_priority="routine", legacy_activator_off=False, holiday_active=False, effective_mode=eff_auto_silent)))
+        self.assertTrue(_is_ha_truthy(speak_tpl.render(in_targets=True, effective_priority="warning", legacy_activator_off=False, holiday_active=False, effective_mode=eff_auto_silent)))
+        self.assertTrue(_is_ha_truthy(speak_tpl.render(in_targets=True, effective_priority="emergency", legacy_activator_off=False, holiday_active=False, effective_mode=eff_auto_silent)))
+
+        # Muted single tablet suppresses routine + warning, PLAYS emergency
+        eff_muted = str(eff_tpl.render(raw_mode="Muted", floor_quiet=False)).strip()
+        self.assertEqual(eff_muted, "muted")
+        self.assertFalse(_is_ha_truthy(speak_tpl.render(in_targets=True, effective_priority="warning", legacy_activator_off=False, holiday_active=False, effective_mode=eff_muted)))
+        self.assertTrue(_is_ha_truthy(speak_tpl.render(in_targets=True, effective_priority="emergency", legacy_activator_off=False, holiday_active=False, effective_mode=eff_muted)))
+
+    def test_robot_vacuum_blueprint_vacuum_only_skips_mop_helpers(self):
+        # Load as raw text to ignore !input tags
+        with open("ha-blueprints/script/homeassistant/robot_vacuum.yaml", encoding="utf-8") as f:
+            raw = f.read()
+        self.assertIn("vacuum_only:", raw)
+        m = re.search(r"missing_entities: >-\n(.*?)\n\n", raw, re.S)
+        self.assertIsNotNone(m)
+        tpl = "\n".join(line[8:] for line in m.group(1).splitlines())
+        res = str(self.env.from_string(tpl).render(
+            queue_text_helper="input_text.ug_rooms_to_clean",
+            clean_type_select="none",
+            cleangenius_select="none",
+            cleaning_mode_select="none",
+            is_vacuum_only=True,
+        )).strip()
+        self.assertEqual(res, "")
+
+    def test_washer_damp_warning_threshold(self):
+        with open("ha-scripts/helpers/appliance_eta.yaml", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        bs = data["template"][1]["binary_sensor"][0]
+        self.assertEqual(bs["default_entity_id"], "binary_sensor.washer_damp_warning")
+        now_dt = datetime(2026, 12, 22, 8, 30, 0, tzinfo=timezone.utc)
+        self.assertTrue(_is_ha_truthy(self.env.from_string(bs["state"]).render(_ha_ctx({
+            "sensor.front_load_washer_current_status": "finished",
+            "input_text.washer_finished_time": "07:15",
+        }, now_dt))))
+        self.assertFalse(_is_ha_truthy(self.env.from_string(bs["state"]).render(_ha_ctx({
+            "sensor.front_load_washer_current_status": "finished",
+            "input_text.washer_finished_time": "08:00",
+        }, now_dt))))
+        # Overnight 12.5-hour check: finished 13:00, checked at 01:30 next morning must stay True!
+        overnight_dt = datetime(2026, 12, 23, 1, 30, 0, tzinfo=timezone.utc)
+        self.assertTrue(_is_ha_truthy(self.env.from_string(bs["state"]).render(_ha_ctx({
+            "sensor.front_load_washer_current_status": "finished",
+            "input_text.washer_finished_time": "13:00",
+        }, overnight_dt))))
+
+    def test_apartment_holiday_mode_tracks_active_apartments(self):
+        with open("ha-scripts/helpers/apartment_holiday_modes.yaml", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        bs = data["template"][0]["binary_sensor"][0]
+        self.assertTrue(_is_ha_truthy(self.env.from_string(bs["state"]).render(_ha_ctx({
+            "input_boolean.eg_holiday_marker": "on",
+            "input_boolean.og1_holiday_marker": "on",
+            "input_boolean.og2_holiday_marker": "on",
+        }))))
+        self.assertFalse(_is_ha_truthy(self.env.from_string(bs["state"]).render(_ha_ctx({
+            "input_boolean.eg_holiday_marker": "on",
+            "input_boolean.og1_holiday_marker": "off",
+            "input_boolean.og2_holiday_marker": "on",
+        }))))
+
+    def test_roof_window_rain_guard_uses_kids_room_label(self):
+        with open("ha-scripts/automations/roof_window_rain_guard.yaml", encoding="utf-8") as f:
+            raw = f.read()
+        self.assertIn("Kids room window", raw)
+        self.assertNotIn("living room window", raw.lower())
+        data = yaml.safe_load(raw)
+        self.assertEqual(data["id"], "roof_window_rain_guard")
+
+    def test_tablet_charger_blueprint_valid(self):
+        with open("ha-blueprints/automation/homeassistant/tablet_battery_charger_control.yaml", encoding="utf-8") as f:
+            raw = f.read()
+        self.assertIn("blueprint:", raw)
+        self.assertIn("default: 21", raw)
+        self.assertIn("default: 80", raw)
+
+    def test_vgn_live_status_computes_next_min(self):
+        with open("ha-scripts/helpers/vgn_bus_live_status.yaml", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        s = data["template"][0]["sensor"][0]
+        tpl = s["attributes"]["next_min_amberg"]
+        res = self.env.from_string(tpl).render(_ha_ctx({
+            "input_number.vgn_bus_486_minutes": "19",
+            "input_number.vgn_bus_456_minutes": "7",
+        }))
+        self.assertEqual(int(str(res).strip()), 7)
+
+    def test_dehumidifier_tank_full_and_mark_emptied_script(self):
+        with open("ha-scripts/helpers/dehumidifier_tank_full.yaml", encoding="utf-8") as f:
+            flag = yaml.safe_load(f)
+        self.assertIn("dehumidifier_tank_full", flag["input_boolean"])
+        self.assertNotIn("initial", flag["input_boolean"]["dehumidifier_tank_full"] or {})
+        with open("ha-scripts/scripts/dehumidifier_mark_emptied.yaml", encoding="utf-8") as f:
+            scr = yaml.safe_load(f)
+        seq = scr["dehumidifier_mark_emptied"]["sequence"]
+        self.assertEqual(seq[0]["action"], "input_boolean.turn_off")
+        self.assertEqual(seq[1]["action"], "input_number.set_value")
+        self.assertEqual(seq[2]["action"], "script.todo_close_task")
+
+    def test_audit_regressions_notify_unknown_quoted_floors_and_robot_display_state(self):
+        with open("ha-scripts/scripts/announce_message.yaml", encoding="utf-8") as f:
+            ann = yaml.safe_load(f)
+        seq = ann["announce_message"]["sequence"]
+        floors_tpl = self.env.from_string(seq[0]["variables"]["target_floors"])
+        parsed_floors = ast.literal_eval(str(floors_tpl.render(floors="['og1', \"eg\"]")).strip())
+        self.assertEqual(parsed_floors, ["og1", "eg"])
+
+        # NotifyEntity with initial 'unknown' state must be treated as ready (not deadlocked), and action must set continue_on_error
+        send_if = seq[1]["repeat"]["sequence"][1]
+        self.assertIs(send_if["then"][0].get("continue_on_error"), True)
+
+        # Stateful helpers must omit 'initial:' so HA restores state across restarts
+        for helper_path in (
+            "ha-scripts/helpers/tablet_audio_modes.yaml",
+            "ha-scripts/helpers/tasks_view_mode.yaml",
+            "ha-scripts/helpers/apartment_holiday_modes.yaml",
+        ):
+            with open(helper_path, encoding="utf-8") as f:
+                raw_helper = f.read()
+            self.assertNotIn("initial:", raw_helper, f"{helper_path} must omit initial: to preserve state across HA restarts")
+
+        # Robot display state must use *_last_skipped_rooms and show Washing/Drying even while binary_sensor.*_robot_cleaning is 'on'
+        with open("ha-scripts/helpers/robot_display_state.yaml", encoding="utf-8") as f:
+            rds = yaml.safe_load(f)
+        eg_sensor = rds["template"][0]["sensor"][0]
+        self.assertIn("eg_last_skipped_rooms", eg_sensor["attributes"]["skipped_rooms"])
+        st_res = str(self.env.from_string(eg_sensor["state"]).render(_ha_ctx({
+            "sensor.eg_cleaning_robot_state": "returning_to_wash",
+            "vacuum.eg_cleaning_robot": "cleaning",
+            "binary_sensor.eg_cleaning_robot_eg_robot_cleaning": "on",
+        }))).strip()
+        self.assertEqual(st_res, "Washing")
+
+    def test_kiosk_nightly_maintenance_blueprint_and_eg_instance(self):
+        with open("ha-scripts/automations/tablet_eg_kiosk_maintenance.yaml", encoding="utf-8") as f:
+            eg_auto = yaml.safe_load(f)
+        self.assertEqual(eg_auto["id"], "tablet_eg_kiosk_maintenance")
+        self.assertEqual(eg_auto["use_blueprint"]["path"], "homeassistant/kiosk_nightly_maintenance.yaml")
+        inp = eg_auto["use_blueprint"]["input"]
+        self.assertEqual(inp["load_start_url_button"], "button.tab_20_wifi_load_start_url")
+        self.assertEqual(inp["clear_cache_button"], "button.tab_20_wifi_clear_browser_cache")
+        self.assertEqual(inp["restart_browser_button"], "button.tab_20_wifi_restart_browser")
+        self.assertEqual(inp["bring_to_foreground_button"], "button.tab_20_wifi_bring_to_foreground")
+        self.assertEqual(inp["foreground_app_sensor"], "sensor.tab_20_wifi_foreground_app")
+        self.assertEqual(inp["free_memory_sensor"], "sensor.tab_20_wifi_free_memory")
+        self.assertEqual(inp["screensaver_switch"], "switch.tab_20_wifi_screensaver")
+        self.assertEqual(inp["safety_sensor"], "sensor.xsense_safety_issues")
+        self.assertEqual(inp["maintenance_time"], "03:30:00")
+        self.assertEqual(inp["deep_clean_weekday"], "sun")
+        self.assertEqual(inp["low_memory_threshold_mb"], 600)
+        self.assertIs(inp["reload_on_ha_start"], True)
+
+        with open("ha-blueprints/automation/homeassistant/kiosk_nightly_maintenance.yaml", encoding="utf-8") as f:
+            raw_bp = f.read()
+        self.assertNotIn("restart_device", raw_bp)
+
+        # Parse blueprint ignoring !input tags
+        class _InputLoader(yaml.SafeLoader):
+            pass
+        _InputLoader.add_constructor("!input", lambda loader, node: f"!input:{loader.construct_scalar(node)}")
+        bp = yaml.load(raw_bp, Loader=_InputLoader)
+        vars_map = bp["actions"][0]["variables"]
+
+        def _eval(states_map, attrs_map=None, now_dt=None):
+            attrs_map = attrs_map or {}
+            ctx = _ha_ctx(states_map, now_dt=now_dt)
+            ctx["state_attr"] = lambda eid, attr: attrs_map.get(eid, {}).get(attr)
+            v = {
+                "v_load_btn": inp["load_start_url_button"],
+                "v_cache_btn": inp["clear_cache_button"],
+                "v_restart_btn": inp["restart_browser_button"],
+                "v_fg_btn": inp["bring_to_foreground_button"],
+                "v_fg_sensor": inp["foreground_app_sensor"],
+                "v_mem_sensor": inp["free_memory_sensor"],
+                "v_ss_switch": inp["screensaver_switch"],
+                "v_safety_sensor": inp["safety_sensor"],
+                "v_deep_day": inp["deep_clean_weekday"],
+                "v_low_mem_mb": inp["low_memory_threshold_mb"],
+                "v_reload_on_start": inp["reload_on_ha_start"],
+            }
+            for key in (
+                "was_screensaver_on",
+                "today_weekday",
+                "free_mem_mb",
+                "is_low_memory",
+                "needs_deep_clean",
+                "needs_foreground",
+                "safety_clear",
+                "tablet_online",
+            ):
+                val = self.env.from_string(vars_map[key]).render({**ctx, **v})
+                if key in ("today_weekday",):
+                    v[key] = str(val).strip()
+                elif key == "free_mem_mb":
+                    v[key] = float(val)
+                else:
+                    v[key] = _is_ha_truthy(val)
+            return v
+
+        wed = datetime(2026, 12, 23, 3, 30, 0, tzinfo=timezone.utc)  # Wednesday
+        sun = datetime(2026, 12, 27, 3, 30, 0, tzinfo=timezone.utc)  # Sunday
+
+        # 1. Weekday + normal RAM (1465.2 MB) -> soft reload, button 'unknown' is online
+        r = _eval(
+            {
+                "button.tab_20_wifi_load_start_url": "unknown",
+                "sensor.tab_20_wifi_free_memory": "1465.2",
+                "sensor.tab_20_wifi_foreground_app": "de.ozerov.fully",
+                "switch.tab_20_wifi_screensaver": "on",
+            },
+            {"sensor.xsense_safety_issues": {"severity": "ok"}},
+            now_dt=wed,
+        )
+        self.assertEqual(r["today_weekday"], "wed")
+        self.assertFalse(r["is_low_memory"])
+        self.assertFalse(r["needs_deep_clean"])
+        self.assertFalse(r["needs_foreground"])
+        self.assertTrue(r["safety_clear"])
+        self.assertTrue(r["tablet_online"])
+        self.assertTrue(r["was_screensaver_on"])
+
+        # 2. Sunday + normal RAM -> weekly deep clean
+        r_sun = _eval(
+            {"button.tab_20_wifi_load_start_url": "unknown", "sensor.tab_20_wifi_free_memory": "1465.2"},
+            {"sensor.xsense_safety_issues": {"severity": "ok"}},
+            now_dt=sun,
+        )
+        self.assertEqual(r_sun["today_weekday"], "sun")
+        self.assertFalse(r_sun["is_low_memory"])
+        self.assertTrue(r_sun["needs_deep_clean"])
+
+        # 3. Weekday + low RAM (450 MB) -> early deep clean
+        r_low = _eval(
+            {"button.tab_20_wifi_load_start_url": "unknown", "sensor.tab_20_wifi_free_memory": "450"},
+            {"sensor.xsense_safety_issues": {"severity": "ok"}},
+            now_dt=wed,
+        )
+        self.assertTrue(r_low["is_low_memory"])
+        self.assertTrue(r_low["needs_deep_clean"])
+
+        # 4. Unavailable RAM -> is_low_memory False
+        r_unavail_ram = _eval(
+            {"button.tab_20_wifi_load_start_url": "unknown", "sensor.tab_20_wifi_free_memory": "unavailable"},
+            {"sensor.xsense_safety_issues": {"severity": "ok"}},
+            now_dt=wed,
+        )
+        self.assertEqual(r_unavail_ram["free_mem_mb"], -1.0)
+        self.assertFalse(r_unavail_ram["is_low_memory"])
+        self.assertFalse(r_unavail_ram["needs_deep_clean"])
+
+        # 5. Emergency alarm active -> safety_clear False
+        r_alarm = _eval(
+            {"button.tab_20_wifi_load_start_url": "unknown", "sensor.tab_20_wifi_free_memory": "1465.2"},
+            {"sensor.xsense_safety_issues": {"severity": "alarm"}},
+            now_dt=wed,
+        )
+        self.assertFalse(r_alarm["safety_clear"])
+
+        # 6. Button unavailable -> tablet_online False
+        r_off = _eval(
+            {"button.tab_20_wifi_load_start_url": "unavailable", "sensor.tab_20_wifi_free_memory": "1465.2"},
+            {"sensor.xsense_safety_issues": {"severity": "ok"}},
+            now_dt=wed,
+        )
+        self.assertFalse(r_off["tablet_online"])
+
+        # 7. Different foreground app -> needs_foreground True
+        r_fg = _eval(
+            {
+                "button.tab_20_wifi_load_start_url": "unknown",
+                "sensor.tab_20_wifi_foreground_app": "com.android.launcher3",
+                "sensor.tab_20_wifi_free_memory": "1465.2",
+            },
+            {"sensor.xsense_safety_issues": {"severity": "ok"}},
+            now_dt=wed,
+        )
+        self.assertTrue(r_fg["needs_foreground"])
+
+    def test_xsense_sbs50_auto_recovery_guardrails(self):
+        with open("ha-scripts/helpers/xsense_sbs50_recovery.yaml", encoding="utf-8") as f:
+            raw_helper = f.read()
+        self.assertNotIn("initial:", raw_helper)
+        helper_data = yaml.safe_load(raw_helper)
+        self.assertIn("xsense_sbs50_last_power_cycle", helper_data["input_datetime"])
+
+        with open("ha-scripts/automations/xsense_sbs50_auto_recovery.yaml", encoding="utf-8") as f:
+            auto = yaml.safe_load(f)
+        self.assertEqual(auto["id"], "xsense_sbs50_auto_recovery")
+        self.assertEqual(auto["mode"], "queued")
+        triggers = {t["id"]: t for t in auto["triggers"]}
+        self.assertIn("watchdog_off", triggers)
+        self.assertEqual(triggers["watchdog_off"]["for"]["seconds"], 20)
+        self.assertIn("ha_started", triggers)
+        self.assertIn("all_offline_10m", triggers)
+
+        vars_map = auto["actions"][2]["variables"]
+        expected_ids = [
+            f"binary_sensor.{'carbon_monoxide_alarm' if d == '0000000d' else 'smoke_alarm'}_sbs5015498072_{d}_online_status"
+            for d in [
+                "00000001", "00000002", "00000003", "00000004", "00000005", "00000006",
+                "00000007", "00000008", "00000009", "0000000a", "0000000b", "0000000c",
+                "0000000d", "0000000f", "00000010", "00000011", "00000012",
+            ]
+        ]
+        self.assertEqual(vars_map["xsense_online_entities"], expected_ids)
+
+        now_dt = datetime(2026, 12, 23, 16, 50, 0).astimezone()
+
+        def _eval(online_states, socket_state="on", severity="ok", last_cycle="unknown"):
+            states_map = dict(online_states)
+            states_map["switch.wi_fi_power_strip_socket_5"] = socket_state
+            states_map["input_datetime.xsense_sbs50_last_power_cycle"] = last_cycle
+            ctx = _ha_ctx(states_map, now_dt=now_dt)
+            ctx["state_attr"] = lambda eid, attr: {"severity": severity}.get(attr) if eid == "sensor.xsense_safety_issues" else None
+            env = _env()
+            env.tests["is_state"] = lambda eid, val: str(states_map.get(eid)) == str(val)
+            v = {"xsense_online_entities": expected_ids}
+            for key in ("all_17_unavailable", "socket_is_on", "safety_not_alarm", "last_cycle_ts", "cooldown_ok", "should_power_cycle"):
+                val = env.from_string(vars_map[key]).render({**ctx, **v})
+                if key == "last_cycle_ts":
+                    v[key] = float(val)
+                else:
+                    v[key] = _is_ha_truthy(val)
+            return v
+
+        all_unavail = {e: "unavailable" for e in expected_ids}
+        one_online = {**all_unavail, expected_ids[0]: "on"}
+
+        # 17/17 unavailable + socket on + ok + first run (unknown) -> power cycle
+        self.assertTrue(_eval(all_unavail)["should_power_cycle"])
+        # 16/17 unavailable -> never power cycle
+        self.assertFalse(_eval(one_online)["should_power_cycle"])
+        # Cooldown 30 min ago -> blocked
+        t_30m = (now_dt - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        self.assertFalse(_eval(all_unavail, last_cycle=t_30m)["should_power_cycle"])
+        # Cooldown 61 min ago -> allowed
+        t_61m = (now_dt - timedelta(minutes=61)).strftime("%Y-%m-%d %H:%M:%S")
+        self.assertTrue(_eval(all_unavail, last_cycle=t_61m)["should_power_cycle"])
+        # Active alarm -> blocked
+        self.assertFalse(_eval(all_unavail, severity="alarm")["should_power_cycle"])
+        # Socket already off -> handled by watchdog, not power cycle
+        self.assertFalse(_eval(all_unavail, socket_state="off")["should_power_cycle"])
+
+    def test_adjustable_quiet_period_binary_sensor_and_popup(self):
+        with open("ha-scripts/helpers/quite_time.yaml", encoding="utf-8") as f:
+            raw_qt = f.read()
+        self.assertNotIn("initial:", raw_qt)
+        qt = yaml.safe_load(raw_qt)
+        self.assertIn("quiet_time_enabled", qt["input_boolean"])
+        self.assertIn("quiet_time_start", qt["input_datetime"])
+        self.assertIn("quiet_time_end", qt["input_datetime"])
+
+        bs = qt["template"][0]["binary_sensor"][0]
+        self.assertEqual(bs["unique_id"], "quiet_time_active")
+        tpl = self.env.from_string(bs["state"])
+
+        def _eval(hour, minute, enabled="on", start="unknown", end="unknown", legacy="off"):
+            now_dt = datetime(2026, 12, 23, hour, minute, 0).astimezone()
+            ctx = _ha_ctx({
+                "input_boolean.quiet_time_enabled": enabled,
+                "input_datetime.quiet_time_start": start,
+                "input_datetime.quiet_time_end": end,
+                "schedule.quite_time": legacy,
+            }, now_dt=now_dt)
+            return _is_ha_truthy(tpl.render(ctx))
+
+        # Default fallback 22:00-07:00 when helpers are unset
+        self.assertTrue(_eval(23, 0))
+        self.assertTrue(_eval(6, 59))
+        self.assertFalse(_eval(7, 0))
+        self.assertFalse(_eval(12, 0))
+        # Custom overnight 21:30-06:30
+        self.assertFalse(_eval(21, 29, start="21:30:00", end="06:30:00"))
+        self.assertTrue(_eval(21, 30, start="21:30:00", end="06:30:00"))
+        self.assertTrue(_eval(6, 29, start="21:30:00", end="06:30:00"))
+        self.assertFalse(_eval(6, 30, start="21:30:00", end="06:30:00"))
+        # Custom same-day 13:00-15:00
+        self.assertFalse(_eval(12, 59, start="13:00:00", end="15:00:00"))
+        self.assertTrue(_eval(13, 30, start="13:00:00", end="15:00:00"))
+        self.assertFalse(_eval(15, 0, start="13:00:00", end="15:00:00"))
+        # Disabled toggle turns sensor off inside window
+        self.assertFalse(_eval(23, 30, enabled="off", start="22:00:00", end="07:00:00"))
+        # Equal start and end -> false
+        self.assertFalse(_eval(10, 0, start="10:00:00", end="10:00:00"))
+        # Legacy schedule.quite_time == 'on' must NOT override tablet popup settings
+        self.assertFalse(_eval(12, 0, enabled="off", legacy="on"))
+        self.assertFalse(_eval(12, 0, enabled="on", start="22:00:00", end="07:00:00", legacy="on"))
+
+        # Check per-tablet quiet helpers & derived binary sensors in tablet_audio_modes.yaml
+        with open("ha-scripts/helpers/tablet_audio_modes.yaml", encoding="utf-8") as f:
+            raw_tam = f.read()
+        self.assertNotIn("initial:", raw_tam)
+        tam = yaml.safe_load(raw_tam)
+        floor_sensors = {s["unique_id"]: s for s in tam["template"][0]["binary_sensor"]}
+        for fl in ("eg", "og1", "og2", "ug"):
+            self.assertIn(f"{fl}_tablet_audio_mode", tam["input_select"])
+            self.assertIn(f"{fl}_tablet_custom_quiet", tam["input_boolean"])
+            self.assertIn(f"{fl}_tablet_quiet_start", tam["input_datetime"])
+            self.assertIn(f"{fl}_tablet_quiet_end", tam["input_datetime"])
+            self.assertIn(f"{fl}_tablet_quiet_active", floor_sensors)
+
+        og1_tpl = self.env.from_string(floor_sensors["og1_tablet_quiet_active"]["state"])
+
+        def _eval_og1(hour, minute, custom="off", start="20:30:00", end="08:00:00", house_active="off"):
+            now_dt = datetime(2026, 12, 23, hour, minute, 0).astimezone()
+            ctx = _ha_ctx({
+                "input_boolean.og1_tablet_custom_quiet": custom,
+                "input_datetime.og1_tablet_quiet_start": start,
+                "input_datetime.og1_tablet_quiet_end": end,
+                "binary_sensor.quiet_time_active": house_active,
+            }, now_dt=now_dt)
+            return _is_ha_truthy(og1_tpl.render(ctx))
+
+        # Inherits house quiet period when custom is off
+        self.assertFalse(_eval_og1(21, 0, custom="off", house_active="off"))
+        self.assertTrue(_eval_og1(12, 0, custom="off", house_active="on"))
+        # Custom overnight 20:30-08:00 overrides house state
+        self.assertTrue(_eval_og1(21, 0, custom="on", start="20:30:00", end="08:00:00", house_active="off"))
+        self.assertTrue(_eval_og1(7, 59, custom="on", start="20:30:00", end="08:00:00", house_active="off"))
+        self.assertFalse(_eval_og1(8, 0, custom="on", start="20:30:00", end="08:00:00", house_active="on"))
+        # Custom same-day nap window 13:00-15:00
+        self.assertTrue(_eval_og1(13, 30, custom="on", start="13:00:00", end="15:00:00", house_active="off"))
+        self.assertFalse(_eval_og1(15, 0, custom="on", start="13:00:00", end="15:00:00", house_active="on"))
+
+        # Check announce_message.yaml uses per-floor quiet_sensor and no legacy schedule.quite_time
+        with open("ha-scripts/scripts/announce_message.yaml", encoding="utf-8") as f:
+            raw_ann = f.read()
+        self.assertNotIn("schedule.quite_time", raw_ann)
+        ann = yaml.safe_load(raw_ann)
+        ann_vars = ann["announce_message"]["sequence"][0]["variables"]
+        registry = ann_vars["tablet_registry"]
+        self.assertEqual(
+            [r["quiet_sensor"] for r in registry],
+            [f"binary_sensor.{fl}_tablet_quiet_active" for fl in ("eg", "og1", "og2", "ug")],
+        )
+        loop_vars = ann["announce_message"]["sequence"][1]["repeat"]["sequence"][0]["variables"]
+        fq_tpl = self.env.from_string(loop_vars["floor_quiet"])
+        em_tpl = self.env.from_string(loop_vars["effective_mode"])
+        ss_tpl = self.env.from_string(loop_vars["should_speak"])
+
+        def _route_floor(floor_entry, states_map, priority="routine"):
+            ctx = _ha_ctx(states_map)
+            v = {
+                "t": floor_entry,
+                "in_targets": True,
+                "global_quiet": _is_ha_truthy(self.env.from_string(ann_vars["global_quiet"]).render(ctx)),
+                "legacy_activator_off": False,
+                "holiday_active": False,
+                "effective_priority": priority,
+                "raw_mode": states_map.get(floor_entry["mode_helper"], "Auto"),
+            }
+            v["floor_quiet"] = _is_ha_truthy(fq_tpl.render({**ctx, **v}))
+            v["effective_mode"] = str(em_tpl.render({**ctx, **v})).strip()
+            return _is_ha_truthy(ss_tpl.render({**ctx, **v}))
+
+        # OG1 in custom quiet hours, EG awake: routine speaks on EG only; warning & emergency speak on both
+        mixed_states = {
+            "binary_sensor.quiet_time_active": "off",
+            "binary_sensor.eg_tablet_quiet_active": "off",
+            "binary_sensor.og1_tablet_quiet_active": "on",
+            "input_select.eg_tablet_audio_mode": "Auto",
+            "input_select.og1_tablet_audio_mode": "Auto",
+        }
+        eg_entry, og1_entry = registry[0], registry[1]
+        self.assertTrue(_route_floor(eg_entry, mixed_states, priority="routine"))
+        self.assertFalse(_route_floor(og1_entry, mixed_states, priority="routine"))
+        self.assertTrue(_route_floor(eg_entry, mixed_states, priority="warning"))
+        self.assertTrue(_route_floor(og1_entry, mixed_states, priority="warning"))
+        self.assertTrue(_route_floor(og1_entry, mixed_states, priority="emergency"))
+
+        # Check the 4 automations no longer reference schedule.quite_time
+        for auto_path in (
+            "ha-scripts/automations/main_door_lock_watchdog_and_autolock.yaml",
+            "ha-scripts/automations/vacuum_deferred_auto_empty.yaml",
+            "ha-scripts/automations/washroom_high_humidity_dehumidify_trigger.yaml",
+            "ha-scripts/automations/washroom_low_temp_heating_trigger.yaml",
+        ):
+            with open(auto_path, encoding="utf-8") as f:
+                auto_raw = f.read()
+            self.assertNotIn("schedule.quite_time", auto_raw, f"{auto_path} must not trigger on legacy schedule.quite_time")
+            self.assertIn("binary_sensor.quiet_time_active", auto_raw)
+
+        # Check house popup YAML & all-tablets overview
+        with open("ha-views/templates/cards/quiet_time_popup.yaml", encoding="utf-8") as f:
+            popup_raw = f.read()
+        for eid in (
+            "binary_sensor.quiet_time_active",
+            "input_boolean.quiet_time_enabled",
+            "input_datetime.quiet_time_start",
+            "input_datetime.quiet_time_end",
+            "input_select.eg_tablet_audio_mode",
+            "binary_sensor.og1_tablet_quiet_active",
+            "binary_sensor.ug_tablet_quiet_active",
+        ):
+            self.assertIn(eid, popup_raw)
+
+        # Check all 4 per-floor popup templates
+        for fl in ("eg", "og1", "og2", "ug"):
+            with open(f"ha-views/templates/cards/tablet_audio_popup_{fl}.yaml", encoding="utf-8") as f:
+                fl_popup = f.read()
+            for eid in (
+                f"input_select.{fl}_tablet_audio_mode",
+                f"binary_sensor.{fl}_tablet_quiet_active",
+                f"input_boolean.{fl}_tablet_custom_quiet",
+                f"input_datetime.{fl}_tablet_quiet_start",
+                f"input_datetime.{fl}_tablet_quiet_end",
+                "input_boolean.quiet_time_enabled",
+            ):
+                self.assertIn(eid, fl_popup)
+
+        # Check all 5 header YAML files wire hold_action and per-floor quiet sensor
+        for hdr_path, fl in (
+            ("ha-views/eg_dashboard/home_view_regions/header.yaml", "eg"),
+            ("ha-views/og1_dashboard/home_view_regions/header.yaml", "og1"),
+            ("ha-views/og2_dashboard/home_view_regions/header.yaml", "og2"),
+            ("ha-views/ug_dashboard/home_view_regions/header.yaml", "ug"),
+            ("ha-views/templates/cards/header_navigation.yaml", "eg"),
+        ):
+            with open(hdr_path, encoding="utf-8") as f:
+                hdr_raw = f.read()
+            self.assertIn("hold_action:", hdr_raw, f"{hdr_path} missing hold_action")
+            self.assertIn(f"binary_sensor.{fl}_tablet_quiet_active", hdr_raw, f"{hdr_path} missing per-floor quiet sensor")
+            self.assertIn(f"tablet_audio_popup_{fl}.yaml", hdr_raw, f"{hdr_path} missing per-floor popup include")
+
+        # Check hold_action across all 3 floor door.yaml files
+        for floor_door in (
+            "ha-views/eg_dashboard/home_view_regions/door.yaml",
+            "ha-views/og1_dashboard/home_view_regions/door.yaml",
+            "ha-views/og2_dashboard/home_view_regions/door.yaml",
+        ):
+            with open(floor_door, encoding="utf-8") as f:
+                door_raw = f.read()
+            self.assertIn("hold_action:", door_raw)
+            self.assertIn("quiet_time_popup.yaml", door_raw)
+
+    def test_vacuum_offline_error_monitor_ignores_empty_or_cleared_errors(self):
+        cases = (
+            (
+                "ha-scripts/automations/vacuum_offline_error_monitor.yaml",
+                "vacuum.eg_cleaning_robot",
+                "sensor.eg_cleaning_robot_error",
+                "ha-views/eg_dashboard/home_view_regions/cleaner.yaml",
+                "timer.eg_drying_time",
+            ),
+            (
+                "ha-scripts/automations/vacuum_og1_offline_error_monitor.yaml",
+                "vacuum.og1_robot",
+                "sensor.og1_robot_error",
+                "ha-views/og1_dashboard/home_view_regions/cleaner.yaml",
+                "timer.og1_drying_time",
+            ),
+        )
+        for auto_path, vac_ent, err_ent, cleaner_path, timer_ent in cases:
+            with open(auto_path, encoding="utf-8") as f:
+                auto = yaml.safe_load(f)
+            trigs = auto["triggers"]
+            err_det = next(t for t in trigs if t["id"] == "error_detected")
+            self.assertEqual(err_det["entity_id"], err_ent)
+            self.assertIn("no_error", err_det["not_to"])
+            res_trigs = [t for t in trigs if t["id"] == "error_resolved"]
+            self.assertTrue(any(t["entity_id"] == err_ent and t.get("to") == "no_error" for t in res_trigs))
+
+            vars_map = auto["actions"][0]["variables"]
+            has_err_tpl = self.env.from_string(vars_map["has_real_error"])
+            msg_tpl = self.env.from_string(vars_map["error_msg"])
+
+            def _eval(err_state, err_val, err_desc, vac_has_error, vac_err_attr):
+                states_map = {err_ent: err_state}
+                attrs_map = {
+                    (err_ent, "value"): err_val,
+                    (err_ent, "description"): err_desc,
+                    (vac_ent, "has_error"): vac_has_error,
+                    (vac_ent, "error"): vac_err_attr,
+                }
+                ctx = _ha_ctx(states_map)
+                ctx["state_attr"] = lambda eid, attr: attrs_map.get((eid, attr))
+                return _is_ha_truthy(has_err_tpl.render(ctx)), str(msg_tpl.render(ctx)).strip()
+
+            # 1. Solved / empty error -> MUST NOT fire
+            self.assertEqual(_eval("no_error", 0, "No error", False, "No error"), (False, ""))
+            # 2. Warning-only (has_error=False) -> MUST NOT fire as blocking error
+            self.assertFalse(_eval("low_water", 100, "Low water warning", False, "Low water")[0])
+            # 3. Real blocking error with multi-line description -> fires with clean first line
+            self.assertEqual(
+                _eval("brush_blocked", 5, "Main brush tangled\nPlease clean main brush", True, "Main brush tangled"),
+                (True, "Main brush tangled"),
+            )
+
+            # Verify cleaner.yaml includes drying countdown timer and Details button in active controls
+            with open(cleaner_path, encoding="utf-8") as f:
+                cleaner_raw = f.read()
+            self.assertIn(timer_ent, cleaner_raw)
+            self.assertIn("custom:timer-card-feature", cleaner_raw)
+            self.assertGreaterEqual(cleaner_raw.count("vacuum_details_popup.yaml"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

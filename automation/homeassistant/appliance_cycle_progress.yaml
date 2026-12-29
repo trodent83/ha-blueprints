@@ -1,0 +1,190 @@
+blueprint:
+  name: Appliance - Cycle Progress & Finish Time Tracker
+  description: "Shared progress tracker for Washer and Dryer: captures initial high-water-mark duration and records HH:MM finish time."
+  domain: automation
+  input:
+    status_sensor:
+      name: Appliance Status Sensor
+      selector:
+        entity:
+          domain: sensor
+    remaining_sensor:
+      name: Remaining Time Sensor
+      selector:
+        entity:
+          domain: sensor
+    notification_event:
+      name: Completion Event Entity
+      selector:
+        entity:
+          domain: event
+    complete_event_type:
+      name: Complete Event Type Name
+      default: washing_is_complete
+      selector:
+        text: {}
+    initial_duration_helper:
+      name: Initial Duration Helper
+      selector:
+        entity:
+          domain: input_number
+    finished_time_helper:
+      name: Finished Time Helper
+      selector:
+        entity:
+          domain: input_text
+
+variables:
+  rem_ent: !input remaining_sensor
+  status_ent: !input status_sensor
+  init_helper: !input initial_duration_helper
+  done_helper: !input finished_time_helper
+  complete_type: !input complete_event_type
+  rem_seconds: >-
+    {% set raw = states(rem_ent) | string | trim %}
+    {% if raw in ['', 'unknown', 'unavailable', 'none', 'None'] %}
+      0
+    {% elif as_timestamp(raw, none) is not none %}
+      {{ [0, as_timestamp(raw) - as_timestamp(now())] | max }}
+    {% elif ':' in raw %}
+      {% set parts = raw.split(':') | map('int', 0) | list %}
+      {% if parts | length == 3 %}
+        {{ parts[0] * 3600 + parts[1] * 60 + parts[2] }}
+      {% elif parts | length == 2 %}
+        {{ parts[0] * 3600 + parts[1] * 60 }}
+      {% else %}
+        0
+      {% endif %}
+    {% elif raw | float(-1) >= 0 %}
+      {% set unit = (state_attr(rem_ent, 'unit_of_measurement') | default('min', true) | string | lower) %}
+      {% if unit in ['s', 'sec', 'secs', 'second', 'seconds'] %}
+        {{ raw | float(0) }}
+      {% elif unit in ['h', 'hr', 'hrs', 'hour', 'hours'] %}
+        {{ raw | float(0) * 3600 }}
+      {% else %}
+        {{ raw | float(0) * 60 }}
+      {% endif %}
+    {% else %}
+      0
+    {% endif %}
+
+triggers:
+  - trigger: state
+    entity_id: !input status_sensor
+    not_from:
+      - unavailable
+      - unknown
+      - running
+      - detecting
+      - spinning
+      - rinsing
+      - drying
+      - cooling
+      - wrinkle_care
+      - pause
+      - paused
+      - error
+      - fault
+    to:
+      - running
+      - detecting
+      - spinning
+      - rinsing
+      - drying
+      - cooling
+      - wrinkle_care
+    id: cycle_start
+  - trigger: state
+    entity_id: !input remaining_sensor
+    id: remaining_updated
+  - trigger: state
+    entity_id: !input status_sensor
+    not_from:
+      - unavailable
+      - unknown
+    to: finished
+    id: cycle_finished
+  - trigger: state
+    entity_id: !input notification_event
+    not_from:
+      - unavailable
+      - unknown
+    not_to:
+      - unavailable
+      - unknown
+    id: cycle_finished_event
+  - trigger: state
+    entity_id: !input status_sensor
+    not_from:
+      - unavailable
+      - unknown
+    to:
+      - power_off
+      - "off"
+      - idle
+      - standby
+      - initial
+    id: cycle_reset
+
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: cycle_start
+        sequence:
+          - action: input_number.set_value
+            target:
+              entity_id: "{{ init_helper }}"
+            data:
+              value: "{{ [0, [86400, rem_seconds | float(0) | round(0) | int] | min] | max }}"
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ done_helper }}"
+            data:
+              value: ""
+      - conditions:
+          - condition: trigger
+            id: remaining_updated
+          - condition: template
+            value_template: >-
+              {{ states(status_ent) not in ['initial', 'pause', 'paused', 'power_off', 'off', 'error', 'fault', 'unavailable', 'unknown', 'finished', 'standby', 'idle']
+                 and (rem_seconds | float(0)) > (states(init_helper) | float(0)) }}
+        sequence:
+          - action: input_number.set_value
+            target:
+              entity_id: "{{ init_helper }}"
+            data:
+              value: "{{ [0, [86400, rem_seconds | float(0) | round(0) | int] | min] | max }}"
+      - conditions:
+          - condition: or
+            conditions:
+              - condition: trigger
+                id: cycle_finished
+              - condition: and
+                conditions:
+                  - condition: trigger
+                    id: cycle_finished_event
+                  - condition: template
+                    value_template: "{{ trigger.to_state is not none and trigger.to_state.attributes.get('event_type') == complete_type }}"
+        sequence:
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ done_helper }}"
+            data:
+              value: "{{ now().strftime('%H:%M') }}"
+          - action: input_number.set_value
+            target:
+              entity_id: "{{ init_helper }}"
+            data:
+              value: 0
+      - conditions:
+          - condition: trigger
+            id: cycle_reset
+        sequence:
+          - action: input_number.set_value
+            target:
+              entity_id: "{{ init_helper }}"
+            data:
+              value: 0
+mode: queued
+max: 10

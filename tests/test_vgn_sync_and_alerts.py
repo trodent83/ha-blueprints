@@ -265,8 +265,11 @@ class TestVGNSyncAndAlerts(unittest.TestCase):
         }
         self.assertTrue(_parse_val(self.env.from_string(cond_tpl).render(ctx2)))
 
-        # Case 3: recently announced < 180s suppresses duplicate trigger
+        # Case 3: recently announced outbound < 180s does NOT suppress return bus,
+        # while recently announced return < 180s DOES suppress duplicate return trigger
         states["input_number.vgn_bus_486_last_announced_ts"] = str(now_dt.timestamp() - 60)
+        self.assertTrue(_parse_val(self.env.from_string(cond_tpl).render(ctx2)))
+        states["input_number.vgn_bus_back_486_last_announced_ts"] = str(now_dt.timestamp() - 60)
         self.assertFalse(_parse_val(self.env.from_string(cond_tpl).render(ctx2)))
 
 

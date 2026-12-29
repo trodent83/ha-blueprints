@@ -61,6 +61,18 @@ blueprint:
       selector:
         entity:
           domain: input_text
+    notification_floors:
+      name: Notification Target Floors
+      description: "Optional target floor(s) passed to script.announce_message (e.g. 'eg', 'og1', or 'all')."
+      default: "all"
+      selector:
+        text: {}
+    vacuum_only:
+      name: Vacuum Only Robot
+      description: "Enable for vacuum-only robots without mopping/water tanks so water-replacement tasks are skipped even when no _cleaning_type helper exists."
+      default: false
+      selector:
+        boolean: {}
 
 mode: single
 
@@ -86,6 +98,8 @@ variables:
   consumable_script: !input consumable_check_script
   corridor_rooms_input: !input corridor_rooms
   last_skipped_helper: !input last_skipped_rooms_helper
+  notify_floors: !input notification_floors
+  vacuum_only_input: !input vacuum_only
   dev_id: "{{ device_id(vacuum_ent) }}"
   # Extract the MAC address from attributes to match the dismissal ID format
   mac_addr: "{{ state_attr(vacuum_ent, 'mac_address') }}"
@@ -112,7 +126,7 @@ variables:
   queue_text_helper: "{{ dev_entities | select('match', '^input_text\\..*_rooms_to_clean$') | first | default('none') }}"
   currently_cleaned_helper: "{{ dev_entities | select('match', '^input_number\\..*_currently_cleaned$') | first | default('none') }}"
   cleaning_type_helper: "{{ dev_entities | select('match', '^input_select\\..*_cleaning_type$') | first | default('none') }}"
-  is_vacuum_only: "{{ cleaning_type_helper != 'none' and states(cleaning_type_helper) | lower == 'vacuum' }}"
+  is_vacuum_only: "{{ (vacuum_only_input | default(false)) or (cleaning_type_helper != 'none' and states(cleaning_type_helper) | lower == 'vacuum') }}"
 
   parsed_corridor_rooms: >-
     {%- set val = corridor_rooms_input | default('', true) | string -%}
@@ -197,6 +211,7 @@ actions:
           entity_id: !input notification_script
         data:
           variables:
+            floors: "{{ notify_floors | default('all', true) }}"
             message: >-
               {% set name_prefix = robot_name if robot_name.lower().startswith(('the ', 'a ')) else ('The ' ~ robot_name) %}
               {% set skipped_str = "" %}

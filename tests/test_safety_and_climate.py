@@ -69,8 +69,13 @@ class TestSafetyAndClimate(unittest.TestCase):
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt.timestamp()
 
+        def _today_at(time_str):
+            parts = [int(p) for p in str(time_str).split(":")]
+            return now_dt.replace(hour=parts[0], minute=parts[1], second=parts[2] if len(parts) > 2 else 0, microsecond=0)
+
         return {
             "now": lambda: now_dt,
+            "today_at": _today_at,
             "timedelta": timedelta,
             "as_datetime": _as_datetime,
             "as_timestamp": _as_timestamp,
@@ -184,6 +189,50 @@ class TestSafetyAndClimate(unittest.TestCase):
             now_dt=now_dt,
         )
         self.assertEqual(str(self.env.from_string(dryer_cfg["state"]).render(ctx_min)).strip(), "10:35")
+
+    def test_appliance_finished_ago_formatting_and_overnight_wrap(self):
+        sensors = self.eta_helper["template"][0]["sensor"]
+        washer_ago = sensors[2]
+        dryer_ago = sensors[3]
+        self.assertEqual(washer_ago["default_entity_id"], "sensor.washer_finished_ago")
+        self.assertEqual(dryer_ago["default_entity_id"], "sensor.dryer_finished_ago")
+
+        def _render_ago(cfg, status_ent, fin_ent, status, fin, now_dt):
+            ctx = self._ha_globals({status_ent: status, fin_ent: fin}, now_dt=now_dt)
+            avail = _parse_val(self.env.from_string(cfg["availability"]).render(ctx))
+            val = str(self.env.from_string(cfg["state"]).render(ctx)).strip()
+            return avail, val
+
+        now_dt = datetime(2026, 12, 23, 8, 0, 0, tzinfo=timezone.utc)
+        # < 1 min -> just now
+        self.assertEqual(_render_ago(washer_ago, "sensor.front_load_washer_current_status", "input_text.washer_finished_time", "finished", "08:00", now_dt), (True, "08:00 · just now"))
+        # 30 min -> 30m ago
+        self.assertEqual(_render_ago(washer_ago, "sensor.front_load_washer_current_status", "input_text.washer_finished_time", "finished", "07:30", now_dt), (True, "07:30 · 30m ago"))
+        # 75 min -> 1h 15m ago
+        self.assertEqual(_render_ago(dryer_ago, "sensor.dryer_current_status", "input_text.dryer_finished_time", "finished", "06:45", now_dt), (True, "06:45 · 1h 15m ago"))
+        # 120 min -> 2h ago
+        self.assertEqual(_render_ago(dryer_ago, "sensor.dryer_current_status", "input_text.dryer_finished_time", "finished", "06:00", now_dt), (True, "06:00 · 2h ago"))
+        # Overnight wrap: finished 23:50, now 00:20 -> 30m ago
+        midnight_dt = datetime(2026, 12, 24, 0, 20, 0, tzinfo=timezone.utc)
+        self.assertEqual(_render_ago(washer_ago, "sensor.front_load_washer_current_status", "input_text.washer_finished_time", "finished", "23:50", midnight_dt), (True, "23:50 · 30m ago"))
+        # Running / off -> unavailable
+        self.assertFalse(_render_ago(washer_ago, "sensor.front_load_washer_current_status", "input_text.washer_finished_time", "running", "07:30", now_dt)[0])
+        self.assertFalse(_render_ago(dryer_ago, "sensor.dryer_current_status", "input_text.dryer_finished_time", "off", "07:30", now_dt)[0])
+
+        # Verify both dashboard cards wire finished_ago and ETA sensors
+        for view_path in (
+            "ha-views/templates/cards/washer_dryer_status.yaml",
+            "ha-views/remote_dashboard/home_view_regions/washer.yaml",
+        ):
+            with open(view_path, encoding="utf-8") as f:
+                raw = f.read()
+            for eid in (
+                "sensor.washer_finished_ago",
+                "sensor.dryer_finished_ago",
+                "sensor.washer_eta",
+                "sensor.dryer_eta",
+            ):
+                self.assertIn(eid, raw, f"{view_path} missing {eid}")
 
     def test_dehumidifier_runtime_tracker_clamped_and_ignores_unavailable(self):
         trig = self.dehum_tracker["triggers"][0]

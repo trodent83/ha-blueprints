@@ -25,11 +25,18 @@ blueprint:
         entity:
           domain: vacuum
           integration: dreame_vacuum
+    vacuum_only:
+      name: Vacuum Only Mode
+      description: "Enable for vacuum-only robots (e.g. future UG basement robot) so CleanGenius/mop selectors are optional."
+      default: false
+      selector:
+        boolean: {}
 
 sequence:
   - variables:
       # Map blueprint inputs to local variables for use inside Jinja templates
       vacuum_ent: !input vacuum_entity
+      is_vacuum_only: !input vacuum_only
 
   - variables:
       # Identify the vacuum device and associated entities.
@@ -53,9 +60,11 @@ sequence:
       missing_entities: >-
         {% set ns = namespace(missing=[]) %}
         {% if queue_text_helper == 'none' %}{% set ns.missing = ns.missing + ['Rooms Text Helper (_rooms_to_clean)'] %}{% endif %}
-        {% if clean_type_select == 'none' %}{% set ns.missing = ns.missing + ['Cleaning Type Selector (_cleaning_type)'] %}{% endif %}
-        {% if cleangenius_select == 'none' %}{% set ns.missing = ns.missing + ['CleanGenius Select (_cleangenius)'] %}{% endif %}
-        {% if cleaning_mode_select == 'none' %}{% set ns.missing = ns.missing + ['Cleaning Mode Select (_cleaning_mode)'] %}{% endif %}
+        {% if not (is_vacuum_only | default(false)) %}
+          {% if clean_type_select == 'none' %}{% set ns.missing = ns.missing + ['Cleaning Type Selector (_cleaning_type)'] %}{% endif %}
+          {% if cleangenius_select == 'none' %}{% set ns.missing = ns.missing + ['CleanGenius Select (_cleangenius)'] %}{% endif %}
+          {% if cleaning_mode_select == 'none' %}{% set ns.missing = ns.missing + ['Cleaning Mode Select (_cleaning_mode)'] %}{% endif %}
+        {% endif %}
         {{ ns.missing | join(', ') }}
 
   # Stop execution and notify the user if any required helpers are missing or vacuum is offline
@@ -91,8 +100,12 @@ sequence:
   - condition: template
     value_template: "{{ current_queue | length > 0 }}"
 
-  # Configure vacuum cleaning mode and CleanGenius settings
+  # Configure vacuum cleaning mode and CleanGenius settings (skipped when vacuum_only is true)
   - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ is_vacuum_only | default(false) }}"
+        sequence: []
       - conditions:
           - condition: template
             value_template: "{{ states(clean_type_select) | string | lower | trim == 'vacuum and mop' }}"

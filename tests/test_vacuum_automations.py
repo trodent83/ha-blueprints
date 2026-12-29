@@ -910,13 +910,18 @@ class TestVacuumScripts(unittest.TestCase):
         self.assertFalse(self._is_ha_truthy(self.env.from_string(stop_cond).render(missing_entities="")))
 
     def test_robot_vacuum_cleaning_mode_selection(self):
-        """Verify cleaning mode choose logic for vacuum, mop, vacuum and mop, and deep clean."""
+        """Verify cleaning mode choose logic for vacuum_only, vacuum, mop, vacuum and mop, and deep clean."""
         choose_block = self.rv_bp["sequence"][5]["choose"]
-        c1 = choose_block[0]["conditions"][0]["value_template"]
-        c2 = choose_block[1]["conditions"][0]["value_template"]
+        c0 = choose_block[0]["conditions"][0]["value_template"]
+        c1 = choose_block[1]["conditions"][0]["value_template"]
+        c2 = choose_block[2]["conditions"][0]["value_template"]
 
         def mock_states(val):
             return lambda ent: val
+
+        # vacuum_only skips mop/CleanGenius configuration
+        self.assertTrue(self._is_ha_truthy(self.env.from_string(c0).render(is_vacuum_only=True)))
+        self.assertFalse(self._is_ha_truthy(self.env.from_string(c0).render(is_vacuum_only=False)))
 
         # Vacuum and mop -> routine_cleaning
         self.assertTrue(self._is_ha_truthy(self.env.from_string(c1).render(clean_type_select="input_select.type", states=mock_states("Vacuum and Mop"))))

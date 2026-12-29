@@ -1,0 +1,90 @@
+blueprint:
+  name: Tablet - Battery Charger Hysteresis Control
+  description: "Manages a wall tablet's smart charger plug with battery hysteresis (default 21%-80%) and ZHA startup recovery."
+  domain: automation
+  input:
+    battery_sensor:
+      name: Battery Level Sensor
+      selector:
+        entity:
+          domain: sensor
+    charger_switch:
+      name: Charger Smart Switch
+      selector:
+        entity:
+          domain: switch
+    low_threshold:
+      name: Turn ON Below (%)
+      default: 21
+      selector:
+        number:
+          min: 10
+          max: 50
+          unit_of_measurement: "%"
+    high_threshold:
+      name: Turn OFF Above (%)
+      default: 80
+      selector:
+        number:
+          min: 60
+          max: 95
+          unit_of_measurement: "%"
+
+triggers:
+  - trigger: numeric_state
+    entity_id: !input battery_sensor
+    above: !input high_threshold
+    id: turn_off
+  - trigger: numeric_state
+    entity_id: !input battery_sensor
+    below: !input low_threshold
+    id: turn_on
+  - trigger: homeassistant
+    event: start
+    id: ha_started
+  - trigger: state
+    entity_id: !input charger_switch
+    from:
+      - unavailable
+      - unknown
+    id: switch_ready
+
+actions:
+  - choose:
+      - conditions:
+          - condition: or
+            conditions:
+              - condition: trigger
+                id: turn_off
+              - condition: and
+                conditions:
+                  - condition: trigger
+                    id:
+                      - ha_started
+                      - switch_ready
+                  - condition: numeric_state
+                    entity_id: !input battery_sensor
+                    above: !input high_threshold
+        sequence:
+          - action: switch.turn_off
+            target:
+              entity_id: !input charger_switch
+      - conditions:
+          - condition: or
+            conditions:
+              - condition: trigger
+                id: turn_on
+              - condition: and
+                conditions:
+                  - condition: trigger
+                    id:
+                      - ha_started
+                      - switch_ready
+                  - condition: numeric_state
+                    entity_id: !input battery_sensor
+                    below: !input low_threshold
+        sequence:
+          - action: switch.turn_on
+            target:
+              entity_id: !input charger_switch
+mode: single
