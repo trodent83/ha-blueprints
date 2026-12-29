@@ -666,16 +666,29 @@ class TestPhase5Modernization(unittest.TestCase):
             data = yaml.safe_load(f)
         sensors = {s["default_entity_id"]: s for s in data["template"][0]["sensor"]}
         bs = data["template"][1]["binary_sensor"][0]
+        unload_bs = {b["default_entity_id"]: b for b in data["template"][2]["binary_sensor"]}
         now_dt = datetime(2026, 12, 29, 14, 15, 0, tzinfo=timezone.utc)
 
-        for st in ("finished", "power_off", "off", "idle", "standby"):
+        for st in ("finished", "end", "power_off", "off", "idle", "standby"):
+            # 1. While "Unload Washer" task is OPEN (washer_needs_unload == 'on'), damp warning activates >= 60m
             ctx_w = _ha_ctx({
                 "sensor.front_load_washer_current_status": st,
                 "input_text.washer_finished_time": "13:00",
+                "binary_sensor.washer_needs_unload": "on",
             }, now_dt)
             self.assertTrue(_is_ha_truthy(self.env.from_string(sensors["sensor.washer_finished_ago"]["availability"]).render(ctx_w)))
             self.assertEqual(str(self.env.from_string(sensors["sensor.washer_finished_ago"]["state"]).render(ctx_w)).strip(), "13:00 · 1h 15m ago")
             self.assertTrue(_is_ha_truthy(self.env.from_string(bs["state"]).render(ctx_w)))
+
+            # 2. Once "Unload Washer" is COMPLETED (washer_needs_unload == 'off') and machine is off, damp warning clears while finished_ago text persists!
+            if st not in ("finished", "end"):
+                ctx_unloaded = _ha_ctx({
+                    "sensor.front_load_washer_current_status": st,
+                    "input_text.washer_finished_time": "13:00",
+                    "binary_sensor.washer_needs_unload": "off",
+                }, now_dt)
+                self.assertEqual(str(self.env.from_string(sensors["sensor.washer_finished_ago"]["state"]).render(ctx_unloaded)).strip(), "13:00 · 1h 15m ago")
+                self.assertFalse(_is_ha_truthy(self.env.from_string(bs["state"]).render(ctx_unloaded)))
 
             ctx_d = _ha_ctx({
                 "sensor.dryer_current_status": st,
@@ -683,6 +696,21 @@ class TestPhase5Modernization(unittest.TestCase):
             }, now_dt)
             self.assertTrue(_is_ha_truthy(self.env.from_string(sensors["sensor.dryer_finished_ago"]["availability"]).render(ctx_d)))
             self.assertEqual(str(self.env.from_string(sensors["sensor.dryer_finished_ago"]["state"]).render(ctx_d)).strip(), "13:45 · 30m ago")
+
+        # Verify trigger-based Washer/Dryer Needs Unload template sensors track open todo.german_home tasks
+        ctx_todos_open = _ha_ctx({}, now_dt)
+        ctx_todos_open["active_todos"] = {
+            "todo.german_home": {"items": [{"summary": "Unload Washer"}, {"summary": "Unload Dryer"}]}
+        }
+        self.assertTrue(_is_ha_truthy(self.env.from_string(unload_bs["binary_sensor.washer_needs_unload"]["state"]).render(ctx_todos_open)))
+        self.assertTrue(_is_ha_truthy(self.env.from_string(unload_bs["binary_sensor.dryer_needs_unload"]["state"]).render(ctx_todos_open)))
+
+        ctx_todos_done = _ha_ctx({}, now_dt)
+        ctx_todos_done["active_todos"] = {
+            "todo.german_home": {"items": [{"summary": "Paper Trash"}]}
+        }
+        self.assertFalse(_is_ha_truthy(self.env.from_string(unload_bs["binary_sensor.washer_needs_unload"]["state"]).render(ctx_todos_done)))
+        self.assertFalse(_is_ha_truthy(self.env.from_string(unload_bs["binary_sensor.dryer_needs_unload"]["state"]).render(ctx_todos_done)))
 
         # When cleared (midnight reset or cycle start), sensors must become unavailable and damp warning false
         ctx_empty = _ha_ctx({
