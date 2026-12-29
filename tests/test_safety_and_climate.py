@@ -215,9 +215,11 @@ class TestSafetyAndClimate(unittest.TestCase):
         # Overnight wrap: finished 23:50, now 00:20 -> 30m ago
         midnight_dt = datetime(2026, 12, 24, 0, 20, 0, tzinfo=timezone.utc)
         self.assertEqual(_render_ago(washer_ago, "sensor.front_load_washer_current_status", "input_text.washer_finished_time", "finished", "23:50", midnight_dt), (True, "23:50 · 30m ago"))
-        # Running or empty finish time -> unavailable; auto-power-off after finishing -> persists finish time
+        # Running or empty finish time -> unavailable; auto-power-off or offline after finishing -> persists finish time
         self.assertFalse(_render_ago(washer_ago, "sensor.front_load_washer_current_status", "input_text.washer_finished_time", "running", "07:30", now_dt)[0])
         self.assertEqual(_render_ago(dryer_ago, "sensor.dryer_current_status", "input_text.dryer_finished_time", "off", "07:30", now_dt), (True, "07:30 · 30m ago"))
+        self.assertEqual(_render_ago(dryer_ago, "sensor.dryer_current_status", "input_text.dryer_finished_time", "unavailable", "07:30", now_dt), (True, "07:30 · 30m ago"))
+        self.assertFalse(_render_ago(dryer_ago, "sensor.dryer_current_status", "input_text.dryer_finished_time", "unavailable", "", now_dt)[0])
         self.assertFalse(_render_ago(dryer_ago, "sensor.dryer_current_status", "input_text.dryer_finished_time", "power_off", "", now_dt)[0])
 
         # Verify both dashboard cards wire finished_ago and ETA sensors
