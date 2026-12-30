@@ -1086,6 +1086,79 @@ class TestPhase5Modernization(unittest.TestCase):
                 ts_doc = yaml.safe_load(f)
             self.assertEqual(ts_doc["input_number"][key]["max"], 9999999999)
 
+    def test_vgn_bus_calendar_nightly_prune_script_and_automation(self):
+        import os
+        import shlex
+        import subprocess
+        import sys
+        import tempfile
+        from datetime import date, timedelta
+
+        with open("ha-scripts/helpers/vgn_bus_calendar_prune.yaml", encoding="utf-8") as f:
+            prune_doc = yaml.safe_load(f)
+        cmd_str = prune_doc["shell_command"]["prune_bus_calendar_ics"]
+        argv = shlex.split(cmd_str)
+        if argv[0] == "python3":
+            argv[0] = sys.executable
+
+        today = date.today()
+        old_d = (today - timedelta(days=10)).strftime("%Y%m%d")
+        yest_d = (today - timedelta(days=1)).strftime("%Y%m%d")
+        today_d = today.strftime("%Y%m%d")
+        tom_d = (today + timedelta(days=1)).strftime("%Y%m%d")
+
+        ics_sample = (
+            "BEGIN:VCALENDAR\n"
+            "PRODID:-//homeassistant.io//local_calendar 1.0//EN\n"
+            "VERSION:2.0\n"
+            f"BEGIN:VEVENT\nUID:old-1\nDTSTART:{old_d}T063000\nDTEND:{old_d}T063500\nSUMMARY:Bus 486 Old\nEND:VEVENT\n"
+            f"BEGIN:VEVENT\nUID:yest-1\nDTSTART:{yest_d}T070000\nDTEND:{yest_d}T070500\nSUMMARY:Bus 456 Yesterday\nEND:VEVENT\n"
+            f"BEGIN:VEVENT\nUID:today-1\nDTSTART:{today_d}T080000\nDTEND:{today_d}T080500\nSUMMARY:Bus 486 Today\n"
+            "DESCRIPTION:Type: Bus | Line: 486 | Direction: Amberg Bahnhof | Stop: \n"
+            " Sulzbach-Rosenberg\\, Bischof-Heckel-Str. (de:09371:18017)\n"
+            "END:VEVENT\n"
+            f"BEGIN:VEVENT\nUID:tom-1\nDTSTART:{tom_d}T090000\nDTEND:{tom_d}T090500\nSUMMARY:Bus 456 Tomorrow\nEND:VEVENT\n"
+            "END:VCALENDAR\n"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            ics_path = os.path.join(td, "bus_scedule.ics")
+            with open(ics_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(ics_sample)
+            env = {**os.environ, "BUS_ICS_PATH": ics_path}
+
+            # First run prunes the 10-day-old event and keeps yesterday/today/tomorrow
+            r1 = subprocess.run(argv, env=env, capture_output=True, text=True, check=True)
+            self.assertIn("kept=3 removed=1", r1.stdout)
+            with open(ics_path, encoding="utf-8") as f:
+                after1 = f.read()
+            self.assertTrue(after1.startswith("BEGIN:VCALENDAR\n"))
+            self.assertTrue(after1.rstrip().endswith("END:VCALENDAR"))
+            self.assertNotIn("UID:old-1", after1)
+            self.assertIn("UID:yest-1", after1)
+            self.assertIn("UID:today-1", after1)
+            self.assertIn("UID:tom-1", after1)
+            self.assertIn("Stop: \n Sulzbach-Rosenberg\\, Bischof-Heckel-Str.", after1)
+
+            # Second run is a no-op (zero writes, mtime unchanged)
+            mtime_before = os.stat(ics_path).st_mtime_ns
+            r2 = subprocess.run(argv, env=env, capture_output=True, text=True, check=True)
+            self.assertIn("kept=3 removed=0", r2.stdout)
+            self.assertEqual(os.stat(ics_path).st_mtime_ns, mtime_before)
+
+        # Verify nightly sync automation runs prune -> reload_config_entry -> delay -> sync script
+        with open("ha-scripts/automations/vgn_bus_nightly_calendar_sync.yaml", encoding="utf-8") as f:
+            sync_auto = yaml.safe_load(f)
+        self.assertEqual(sync_auto["id"], "vgn_bus_nightly_calendar_sync")
+        self.assertEqual(sync_auto["triggers"][0]["at"], "03:30:00")
+        self.assertEqual(sync_auto["mode"], "single")
+        actions = sync_auto["actions"]
+        self.assertEqual(actions[0]["action"], "shell_command.prune_bus_calendar_ics")
+        self.assertEqual(actions[1]["action"], "homeassistant.reload_config_entry")
+        self.assertEqual(actions[1]["data"]["entry_id"], "01M2FC26ZZE3MRDRGAC9H3WK6K")
+        self.assertIn("delay", actions[2])
+        self.assertEqual(actions[3]["action"], "script.vgn_bus_sync_calendar")
+
 
 if __name__ == "__main__":
     unittest.main()
