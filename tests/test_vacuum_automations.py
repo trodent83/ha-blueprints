@@ -932,7 +932,8 @@ class TestVacuumScripts(unittest.TestCase):
 
         # Default fallback
         def_action = self.rv_bp["sequence"][5]["default"]
-        mode_val_tmpl = def_action[1]["data"]["option"]
+        self.assertIn("wait_template", def_action[1])
+        mode_val_tmpl = def_action[2]["then"][0]["data"]["option"]
         self.assertEqual(self.env.from_string(mode_val_tmpl).render(clean_type_select="input_select.type", states=mock_states("vacuum")), "sweeping")
         self.assertEqual(self.env.from_string(mode_val_tmpl).render(clean_type_select="input_select.type", states=mock_states("mop")), "mopping")
 

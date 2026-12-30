@@ -1159,6 +1159,55 @@ class TestPhase5Modernization(unittest.TestCase):
         self.assertIn("delay", actions[2])
         self.assertEqual(actions[3]["action"], "script.vgn_bus_sync_calendar")
 
+    def test_robot_vacuum_waits_for_cleaning_mode_after_disabling_cleangenius(self):
+        class _HALoader(yaml.SafeLoader):
+            pass
+
+        _HALoader.add_constructor("!input", lambda loader, node: f"!input {loader.construct_scalar(node)}")
+
+        with open("ha-blueprints/script/homeassistant/robot_vacuum.yaml", encoding="utf-8") as f:
+            bp = yaml.load(f, Loader=_HALoader)
+
+        choose_step = next(step for step in bp["sequence"] if "choose" in step)
+        default_seq = choose_step["default"]
+
+        # 1. Disables CleanGenius first
+        self.assertEqual(default_seq[0]["action"], "select.select_option")
+        self.assertEqual(default_seq[0]["data"]["option"], "off")
+
+        # 2. Waits up to 5s (continue_on_timeout: true) for cleaning_mode_select to become available
+        wait_step = default_seq[1]
+        self.assertIn("wait_template", wait_step)
+        self.assertEqual(wait_step["timeout"], "00:00:05")
+        self.assertIs(wait_step["continue_on_timeout"], True)
+
+        # 3. Guards select.select_option with availability check and continue_on_error: true
+        if_step = default_seq[2]
+        cond_tpl = if_step["if"][0]["value_template"]
+        select_step = if_step["then"][0]
+        self.assertEqual(select_step["action"], "select.select_option")
+        self.assertIs(select_step["continue_on_error"], True)
+
+        # 4. Verify Jinja rendering for wait/if conditions and option mapping
+        wait_jinja = self.env.from_string(wait_step["wait_template"])
+        cond_jinja = self.env.from_string(cond_tpl)
+        opt_jinja = self.env.from_string(select_step["data"]["option"])
+
+        unavail_ctx = _ha_ctx({"select.og1_robot_cleaning_mode": "unavailable"})
+        self.assertFalse(_is_ha_truthy(wait_jinja.render(unavail_ctx, cleaning_mode_select="select.og1_robot_cleaning_mode")))
+        self.assertFalse(_is_ha_truthy(cond_jinja.render(unavail_ctx, cleaning_mode_select="select.og1_robot_cleaning_mode")))
+
+        avail_ctx = _ha_ctx({
+            "select.og1_robot_cleaning_mode": "sweeping",
+            "input_select.og1_cleaning_type": "Mop",
+        })
+        self.assertTrue(_is_ha_truthy(wait_jinja.render(avail_ctx, cleaning_mode_select="select.og1_robot_cleaning_mode")))
+        self.assertTrue(_is_ha_truthy(cond_jinja.render(avail_ctx, cleaning_mode_select="select.og1_robot_cleaning_mode")))
+        self.assertEqual(str(opt_jinja.render(avail_ctx, clean_type_select="input_select.og1_cleaning_type")).strip(), "mopping")
+
+        vac_ctx = _ha_ctx({"input_select.og1_cleaning_type": "Vacuum"})
+        self.assertEqual(str(opt_jinja.render(vac_ctx, clean_type_select="input_select.og1_cleaning_type")).strip(), "sweeping")
+
 
 if __name__ == "__main__":
     unittest.main()

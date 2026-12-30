@@ -130,11 +130,19 @@ sequence:
           entity_id: "{{ cleangenius_select }}"
         data:
           option: "off"
-      - action: select.select_option
-        target:
-          entity_id: "{{ cleaning_mode_select }}"
-        data:
-          option: "{{ 'mopping' if (states(clean_type_select) | string | lower | trim == 'mop') else 'sweeping' }}"
+      - wait_template: "{{ states(cleaning_mode_select) not in ['unavailable', 'unknown'] }}"
+        timeout: "00:00:05"
+        continue_on_timeout: true
+      - if:
+          - condition: template
+            value_template: "{{ states(cleaning_mode_select) not in ['unavailable', 'unknown'] }}"
+        then:
+          - action: select.select_option
+            continue_on_error: true
+            target:
+              entity_id: "{{ cleaning_mode_select }}"
+            data:
+              option: "{{ 'mopping' if (states(clean_type_select) | string | lower | trim == 'mop') else 'sweeping' }}"
 
   - delay: "00:00:01"
 
