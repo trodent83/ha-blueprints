@@ -21,17 +21,30 @@ def _ha_ctx(states_map=None, now_dt=None):
         h, m, s = [int(x) for x in str(hms).split(":")]
         return now_dt.replace(hour=h, minute=m, second=s, microsecond=0)
 
-    def _as_ts(val, default=None):
+    def _as_dt(val):
         if isinstance(val, datetime):
-            return val.timestamp()
+            return val
+        if not val:
+            return None
         try:
-            return datetime.fromisoformat(str(val).replace("Z", "+00:00")).timestamp()
+            dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=now_dt.tzinfo or timezone.utc)
+            return dt
         except Exception:
-            return default
+            return None
+
+    def _as_ts(val, default=None):
+        dt = _as_dt(val)
+        if dt is not None:
+            return dt.timestamp()
+        return default
 
     return {
         "now": lambda: now_dt,
         "today_at": _today_at,
+        "as_datetime": _as_dt,
+        "as_local": lambda dt: dt,
         "as_timestamp": _as_ts,
         "states": lambda eid: states_map.get(eid, "unknown"),
         "is_state": lambda eid, val: str(states_map.get(eid)) == str(val),
@@ -212,8 +225,9 @@ class TestPhase5Modernization(unittest.TestCase):
         self.assertEqual(inp["foreground_app_sensor"], "sensor.tab_20_wifi_foreground_app")
         self.assertEqual(inp["free_memory_sensor"], "sensor.tab_20_wifi_free_memory")
         self.assertEqual(inp["screensaver_switch"], "switch.tab_20_wifi_screensaver")
+        self.assertEqual(inp["screen_switch"], "switch.tab_20_wifi_screen")
         self.assertEqual(inp["safety_sensor"], "sensor.xsense_safety_issues")
-        self.assertEqual(inp["maintenance_time"], "03:30:00")
+        self.assertEqual(inp["maintenance_time"], "03:40:00")
         self.assertEqual(inp["deep_clean_weekday"], "sun")
         self.assertEqual(inp["low_memory_threshold_mb"], 600)
         self.assertIs(inp["reload_on_ha_start"], True)
@@ -876,6 +890,201 @@ class TestPhase5Modernization(unittest.TestCase):
             kc_doc = yaml.safe_load(f)
         self.assertEqual(kc_doc["mode"], "kiosk_control")
         self.assertEqual(kc_doc["kiosk_prefix"], "tab_20_wifi")
+
+    def test_drying_climate_automation_limits_helpers_and_popup(self):
+        for helper_path in (
+            "ha-scripts/helpers/drying_climate_limits.yaml",
+            "ha-scripts/helpers/dehumidifier_cleaning_threshold.yaml",
+        ):
+            with open(helper_path, encoding="utf-8") as f:
+                raw_h = f.read()
+            self.assertNotIn("initial:", raw_h, f"{helper_path} must omit 'initial:' so user edits persist across restarts")
+
+        with open("ha-scripts/helpers/drying_climate_limits.yaml", encoding="utf-8") as f:
+            dcl = yaml.safe_load(f)
+        for b_key in ("drying_climate_limits_seeded", "washroom_auto_dehum_enabled", "washroom_auto_heat_enabled"):
+            self.assertIn(b_key, dcl["input_boolean"])
+        for n_key in ("washroom_freeze_alert_temp", "washroom_max_run_hours"):
+            self.assertIn(n_key, dcl["input_number"])
+
+        with open("ha-scripts/automations/drying_climate_limits_seed_defaults.yaml", encoding="utf-8") as f:
+            seeder = yaml.safe_load(f)
+        self.assertEqual(seeder["id"], "drying_climate_limits_seed_defaults")
+
+        with open("ha-scripts/automations/washroom_high_humidity_dehumidify_trigger.yaml", encoding="utf-8") as f:
+            dehum_raw = f.read()
+        self.assertIn("input_boolean.washroom_auto_dehum_enabled", dehum_raw)
+
+        with open("ha-scripts/automations/washroom_low_temp_heating_trigger.yaml", encoding="utf-8") as f:
+            heat_raw = f.read()
+            heat_doc = yaml.safe_load(heat_raw)
+        self.assertIn("input_boolean.washroom_auto_heat_enabled", heat_raw)
+        freeze_trigs = [t for t in heat_doc["triggers"] if t.get("id") == "freeze_risk"]
+        self.assertEqual(len(freeze_trigs), 1)
+        self.assertEqual(freeze_trigs[0]["below"], "input_number.washroom_freeze_alert_temp")
+
+        with open("ha-scripts/automations/washroom_mode_control.yaml", encoding="utf-8") as f:
+            mode_doc = yaml.safe_load(f)
+        ext_tpl = mode_doc["actions"][-1]["data"]["extension_seconds"]
+        self.assertIn("input_number.washroom_max_run_hours", ext_tpl)
+        # Verify template evaluates 2.0h -> 7200s and clamps [0.5h..8.0h] -> [1800s..28800s]
+        rendered_def = int(self.env.from_string(ext_tpl).render(_ha_ctx({"input_number.washroom_max_run_hours": "2.0"})))
+        rendered_hi = int(self.env.from_string(ext_tpl).render(_ha_ctx({"input_number.washroom_max_run_hours": "12.0"})))
+        rendered_lo = int(self.env.from_string(ext_tpl).render(_ha_ctx({"input_number.washroom_max_run_hours": "0.1"})))
+        self.assertEqual(rendered_def, 7200)
+        self.assertEqual(rendered_hi, 28800)
+        self.assertEqual(rendered_lo, 1800)
+
+        with open("ha-views/templates/cards/drying_climate_limits_popup.yaml", encoding="utf-8") as f:
+            popup_doc = yaml.safe_load(f)
+        self.assertEqual(popup_doc["mode"], "drying_limits")
+
+        for rad_card in (
+            "ha-views/templates/cards/washroom_radiator_compact.yaml",
+            "ha-views/templates/cards/washroom_radiator.yaml",
+        ):
+            with open(rad_card, encoding="utf-8") as f:
+                rad_raw = f.read()
+            self.assertIn("header_tap_action:", rad_raw)
+            self.assertIn("drying_climate_limits_popup.yaml", rad_raw)
+
+    def test_appliance_eta_mutating_only_todo_triggers_and_multiday_timestamps(self):
+        import glob as _glob
+
+        with open("ha-scripts/helpers/appliance_eta.yaml", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        self.assertEqual(len(data["template"]), 3)
+        unload_block = data["template"][2]
+        call_svc_trigs = [
+            t for t in unload_block["triggers"]
+            if t.get("trigger") == "event" and t.get("event_type") == "call_service"
+        ]
+        self.assertEqual(len(call_svc_trigs), 4)
+        services = {t["event_data"].get("service") for t in call_svc_trigs}
+        self.assertEqual(
+            services,
+            {"add_item", "update_item", "remove_item", "remove_completed_items"},
+        )
+        self.assertTrue(all(t["event_data"].get("domain") == "todo" for t in call_svc_trigs))
+        self.assertEqual(unload_block["actions"][0]["then"][0]["delay"], "00:00:02")
+
+        # Multi-day YYYY-MM-DD HH:MM and ISO timestamps must not wrap modulo 24h
+        sensors = {s["default_entity_id"]: s for s in data["template"][0]["sensor"]}
+        damp_bs = data["template"][1]["binary_sensor"][0]
+        now_dt = datetime(2026, 12, 30, 13, 15, 0, tzinfo=timezone.utc)
+        ctx_24h = _ha_ctx({
+            "sensor.front_load_washer_current_status": "finished",
+            "input_text.washer_finished_time": "2026-12-29 13:00",
+            "binary_sensor.washer_needs_unload": "on",
+            "sensor.dryer_current_status": "off",
+            "input_text.dryer_finished_time": "2026-12-29T12:15:00+00:00",
+        }, now_dt=now_dt)
+        self.assertEqual(
+            str(self.env.from_string(sensors["sensor.washer_finished_ago"]["state"]).render(ctx_24h)).strip(),
+            "13:00 · 24h 15m ago",
+        )
+        self.assertTrue(_is_ha_truthy(self.env.from_string(damp_bs["state"]).render(ctx_24h)))
+        self.assertEqual(
+            str(self.env.from_string(sensors["sensor.dryer_finished_ago"]["state"]).render(ctx_24h)).strip(),
+            "12:15 · 25h ago",
+        )
+
+    def test_washroom_low_temp_freeze_risk_never_suppressed_by_blockers(self):
+        with open("ha-scripts/automations/washroom_low_temp_heating_trigger.yaml", encoding="utf-8") as f:
+            auto = yaml.safe_load(f)
+        # Global conditions must be empty so freeze_risk (< 6°C) is never gated out
+        self.assertEqual(auto.get("conditions", []), [])
+        ctrl_trigs = [
+            t for t in auto["triggers"]
+            if t.get("entity_id") == "input_select.washroom_control" and t.get("to") == "None"
+        ]
+        self.assertEqual(len(ctrl_trigs), 1)
+        self.assertEqual(ctrl_trigs[0]["for"]["minutes"], 15)
+
+        freeze_if = auto["actions"][1]
+        cond_tpl = self.env.from_string(freeze_if["if"][0]["value_template"])
+        msg_tpl = self.env.from_string(freeze_if["then"][0]["variables"]["freeze_status_msg"])
+
+        class _Trig:
+            def __init__(self, tid):
+                self.id = tid
+
+        # 1. Heating already active when temp drops below freeze_alert_temp -> still alerts!
+        st_active = {
+            "sensor.sonoff_snzb_02d_temperature": "5.2",
+            "input_number.washroom_freeze_alert_temp": "6.0",
+            "input_select.washroom_control": "Heating",
+            "binary_sensor.washroom_side_door_sensor": "off",
+            "climate.kesser_oil_radiator": "heat",
+            "input_boolean.washroom_auto_heat_enabled": "on",
+        }
+        ctx_act = {**_ha_ctx(st_active), "trigger": _Trig("freeze_risk")}
+        self.assertTrue(_is_ha_truthy(cond_tpl.render(ctx_act)))
+        self.assertIn("Heating is active", str(msg_tpl.render(ctx_act)))
+
+        # 2. Side door open / radiator offline / auto-heat off -> alerts with blocked reasons!
+        for extra_states, expected_reason in (
+            ({"binary_sensor.washroom_side_door_sensor": "on"}, "side door is open"),
+            ({"climate.kesser_oil_radiator": "unavailable"}, "radiator is offline"),
+            ({"input_boolean.washroom_auto_heat_enabled": "off"}, "auto-heat is disabled"),
+        ):
+            st_blk = {
+                "sensor.sonoff_snzb_02d_temperature": "4.8",
+                "input_number.washroom_freeze_alert_temp": "6.0",
+                "input_select.washroom_control": "None",
+                "binary_sensor.washroom_side_door_sensor": "off",
+                "climate.kesser_oil_radiator": "off",
+                "input_boolean.washroom_auto_heat_enabled": "on",
+                **extra_states,
+            }
+            ctx_blk = {**_ha_ctx(st_blk), "trigger": _Trig("freeze_risk")}
+            self.assertTrue(_is_ha_truthy(cond_tpl.render(ctx_blk)))
+            rendered_msg = str(msg_tpl.render(ctx_blk))
+            self.assertIn("blocked", rendered_msg)
+            self.assertIn(expected_reason, rendered_msg)
+
+    def test_todo_close_task_empty_search_and_empty_list_guard(self):
+        with open("ha-scripts/scripts/todo_close_task.yaml", encoding="utf-8") as f:
+            doc = yaml.safe_load(f)
+        seq = doc["todo_close_task"]["sequence"]
+        # Guard step must sit BEFORE todo.get_items
+        self.assertIn("if", seq[1])
+        self.assertEqual(seq[1]["then"][0]["stop"], "Empty search term or target to-do list has no active tasks")
+        self.assertEqual(seq[2]["action"], "todo.get_items")
+
+        guard_tpl = self.env.from_string(seq[1]["if"][0]["value_template"])
+        # Empty or whitespace search_term stops immediately even when list has items
+        ctx_has_items = _ha_ctx({"todo.german_home": "4"})
+        self.assertTrue(_is_ha_truthy(guard_tpl.render({**ctx_has_items, "target_list": "todo.german_home", "search_term": ""})))
+        self.assertTrue(_is_ha_truthy(guard_tpl.render({**ctx_has_items, "target_list": "todo.german_home", "search_term": "   "})))
+        # Empty list (0 items) stops immediately even with valid search_term
+        ctx_empty_list = _ha_ctx({"todo.german_home": "0"})
+        self.assertTrue(_is_ha_truthy(guard_tpl.render({**ctx_empty_list, "target_list": "todo.german_home", "search_term": "Unload Washer"})))
+        # Non-empty search_term + non-empty list proceeds (guard False)
+        self.assertFalse(_is_ha_truthy(guard_tpl.render({**ctx_has_items, "target_list": "todo.german_home", "search_term": "Unload Washer"})))
+
+        with open("ha-scripts/scripts/todo_get_active_tasks.yaml", encoding="utf-8") as f:
+            get_doc = yaml.safe_load(f)
+        self.assertEqual(get_doc["todo_get_active_tasks"]["mode"], "parallel")
+        self.assertEqual(get_doc["todo_get_active_tasks"]["max"], 10)
+
+    def test_vgn_bus_helpers_omit_initial_and_ts_max_bumped(self):
+        import glob as _glob
+
+        vgn_files = sorted(_glob.glob("ha-scripts/helpers/vgn_bus_*.yaml"))
+        self.assertGreaterEqual(len(vgn_files), 11)
+        for vf in vgn_files:
+            with open(vf, encoding="utf-8") as f:
+                raw = f.read()
+            self.assertNotIn("initial:", raw, f"{vf} must omit 'initial:' so HA restores state across restarts")
+
+        for ts_path, key in (
+            ("ha-scripts/helpers/vgn_bus_456_last_announced_ts.yaml", "vgn_bus_456_last_announced_ts"),
+            ("ha-scripts/helpers/vgn_bus_486_last_announced_ts.yaml", "vgn_bus_486_last_announced_ts"),
+        ):
+            with open(ts_path, encoding="utf-8") as f:
+                ts_doc = yaml.safe_load(f)
+            self.assertEqual(ts_doc["input_number"][key]["max"], 9999999999)
 
 
 if __name__ == "__main__":

@@ -137,8 +137,10 @@ variables:
       []
     {%- endif -%}
 
-  # Compute skipped rooms dynamically from the remaining items in queue_text_helper before resetting it
+  # Compute skipped rooms dynamically from any mid-run skips recorded in last_skipped_helper plus remaining items in queue_text_helper before resetting it
   skipped_rooms: >-
+    {%- set prev_raw = states(last_skipped_helper) if (last_skipped_helper is defined and (last_skipped_helper | string | trim != '') and states is defined) else '' -%}
+    {%- set prev_list = (prev_raw.split(',') | map('trim') | reject('equalto', '') | list) if prev_raw not in ['unknown', 'unavailable', 'none', 'None', ''] else [] -%}
     {%- set val = states(queue_text_helper) if queue_text_helper != 'none' else '[]' -%}
     {%- set c_raw = (corridor_rooms_input | default('', true) | string) | replace('[', '') | replace(']', '') | replace(' ', '') -%}
     {%- set corridor_list = c_raw.split(',') | map('int', 0) | select('gt', 0) | list if c_raw != '' else [] -%}
@@ -148,25 +150,32 @@ variables:
       {%- set skipped_ids = raw.split(',') | map('int', 0) | select('gt', 0) | reject('in', corridor_list) | list -%}
     {%- endif -%}
     {%- set rooms_dict = state_attr(vacuum_ent, 'rooms') -%}
-    {%- set ns = namespace(all_rooms=[]) -%}
+    {%- set ns = namespace(all_rooms=[], merged=[]) -%}
     {%- if rooms_dict -%}
       {%- for map, rooms in rooms_dict.items() -%}
         {%- set ns.all_rooms = ns.all_rooms + rooms -%}
       {%- endfor -%}
     {%- endif -%}
-    {{ ns.all_rooms | selectattr('id', 'in', skipped_ids) | map(attribute='name') | list }}
+    {%- set queue_skipped = ns.all_rooms | selectattr('id', 'in', skipped_ids) | map(attribute='name') | list -%}
+    {%- for r in (prev_list + queue_skipped) -%}
+      {%- set r_clean = r | string | trim -%}
+      {%- if r_clean != '' and r_clean not in ns.merged -%}
+        {%- set ns.merged = ns.merged + [r_clean] -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{ ns.merged }}
 
 actions:
-  # Persist skipped rooms for dashboard visibility/retry if configured
+  # Persist merged skipped rooms for dashboard visibility/retry (or clear when none were skipped) if configured
   - if:
       - condition: template
-        value_template: "{{ last_skipped_helper != '' and (skipped_rooms | length > 0) }}"
+        value_template: "{{ last_skipped_helper != '' }}"
     then:
       - action: input_text.set_value
         target:
           entity_id: "{{ last_skipped_helper }}"
         data:
-          value: "{{ (skipped_rooms | join(', '))[:255] }}"
+          value: "{{ (skipped_rooms | join(', '))[:255] if (skipped_rooms | length > 0) else '' }}"
 
   # Reset the rooms to clean helper to empty the queue
   - if:
@@ -214,9 +223,18 @@ actions:
             floors: "{{ notify_floors | default('all', true) }}"
             message: >-
               {% set name_prefix = robot_name if robot_name.lower().startswith(('the ', 'a ')) else ('The ' ~ robot_name) %}
+              {% set helper_raw = states(last_skipped_helper) if (last_skipped_helper is defined and (last_skipped_helper | string | trim != '') and states is defined) else '' %}
+              {% set helper_list = (helper_raw.split(',') | map('trim') | reject('equalto', '') | list) if helper_raw not in ['unknown', 'unavailable', 'none', 'None', ''] else [] %}
+              {% set ns = namespace(combined=[]) %}
+              {% for r in (helper_list + (skipped_rooms | default([], true))) %}
+                {% set rc = r | string | trim %}
+                {% if rc != '' and rc not in ns.combined %}
+                  {% set ns.combined = ns.combined + [rc] %}
+                {% endif %}
+              {% endfor %}
               {% set skipped_str = "" %}
-              {% if skipped_rooms | length > 0 %}
-                {% set skipped_str = ", but skipped some rooms: " ~ skipped_rooms | join(', ') %}
+              {% if ns.combined | length > 0 %}
+                {% set skipped_str = ", but skipped some rooms: " ~ ns.combined | join(', ') %}
               {% endif %}
               {% if is_vacuum_only %}
                 {{ name_prefix }} has finished cleaning and is back at its dock{{ skipped_str }}.

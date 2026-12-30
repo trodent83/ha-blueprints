@@ -46,6 +46,12 @@ blueprint:
       selector:
         entity:
           domain: switch
+    screen_switch:
+      name: Screen Power Switch (Optional)
+      default: ""
+      selector:
+        entity:
+          domain: switch
     safety_sensor:
       name: Safety Summary Sensor (Alarm Gate)
       default: sensor.xsense_safety_issues
@@ -124,11 +130,21 @@ actions:
       v_fg_sensor: !input foreground_app_sensor
       v_mem_sensor: !input free_memory_sensor
       v_ss_switch: !input screensaver_switch
+      v_screen_switch: !input screen_switch
       v_safety_sensor: !input safety_sensor
       v_deep_day: !input deep_clean_weekday
       v_low_mem_mb: !input low_memory_threshold_mb
       v_reload_on_start: !input reload_on_ha_start
+      resolved_screen_switch: >-
+        {% if (v_screen_switch | default('') | string | trim | length) > 0 %}
+          {{ v_screen_switch | string | trim }}
+        {% elif (v_ss_switch | default('') | string | trim).endswith('_screensaver') %}
+          {{ (v_ss_switch | string | trim)[:-12] ~ '_screen' }}
+        {% else %}
+          {{ '' }}
+        {% endif %}
       was_screensaver_on: "{{ (v_ss_switch | string | length > 0) and is_state(v_ss_switch, 'on') }}"
+      was_screen_off: "{{ (resolved_screen_switch | trim | length > 0) and is_state(resolved_screen_switch | trim, 'off') }}"
       today_weekday: "{{ ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'][now().weekday()] }}"
       free_mem_mb: "{{ states(v_mem_sensor) | float(-1) if (v_mem_sensor | string | length > 0) else -1 }}"
       is_low_memory: "{{ free_mem_mb >= 0 and free_mem_mb < (v_low_mem_mb | float(600)) }}"
@@ -201,6 +217,20 @@ actions:
       - action: switch.turn_on
         target:
           entity_id: "{{ v_ss_switch }}"
+        continue_on_error: true
+
+  # Restore dark screen after browser restart / maintenance if screen was off beforehand and no emergency alarm is active
+  - if:
+      - condition: template
+        value_template: "{{ was_screen_off and (resolved_screen_switch | trim | length > 0) }}"
+    then:
+      - delay:
+          seconds: !input screensaver_restore_delay_seconds
+      - condition: template
+        value_template: "{{ (v_safety_sensor | string | length == 0) or (state_attr(v_safety_sensor, 'severity') != 'alarm') }}"
+      - action: switch.turn_off
+        target:
+          entity_id: "{{ resolved_screen_switch | trim }}"
         continue_on_error: true
 
 mode: single

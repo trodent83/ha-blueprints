@@ -94,7 +94,9 @@ variables:
 triggers:
   - trigger: state
     entity_id: !input vacuum_entity
-    from: docked
+    from:
+      - docked
+      - idle
     to: cleaning
   - trigger: state
     entity_id: !input vacuum_entity
@@ -136,7 +138,7 @@ actions:
         {% else %}
           []
         {% endif %}
-      is_undocking: "{{ trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state == 'docked' }}"
+      is_undocking: "{{ trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state in ['docked', 'idle'] }}"
       # Get the segment currently being cleaned from the vacuum attributes
       active_segment: "{{ state_attr(vacuum_ent, 'current_segment') | int(0) }}"
 
@@ -178,7 +180,7 @@ actions:
       - conditions:
           - condition: template
             value_template: >-
-              {% set undock = is_undocking if is_undocking is defined else (trigger is defined and trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state == 'docked') %}
+              {% set undock = is_undocking if is_undocking is defined else (trigger is defined and trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state in ['docked', 'idle']) %}
               {{ (not undock or active_segment > 0) and active_segment == current_queue[0] }}
         sequence:
           # Update the currently cleaned room helper with the active segment ID
@@ -209,7 +211,7 @@ actions:
       - conditions:
           - condition: template
             value_template: >-
-              {% set undock = is_undocking if is_undocking is defined else (trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state == 'docked') %}
+              {% set undock = is_undocking if is_undocking is defined else (trigger.from_state is defined and trigger.from_state is not none and trigger.from_state.state in ['docked', 'idle']) %}
               {{ not undock and active_segment in current_queue }}
         sequence:
           # Calculate skipped rooms (excluding corridor pass-through nodes) and notify if target script is configured
@@ -235,7 +237,17 @@ actions:
                 target:
                   entity_id: "{{ last_skipped_helper }}"
                 data:
-                  value: "{{ (skipped_rooms | join(', '))[:255] }}"
+                  value: >-
+                    {%- set prev_raw = states(last_skipped_helper) if (states is defined and last_skipped_helper != '') else '' -%}
+                    {%- set prev_list = (prev_raw.split(',') | map('trim') | reject('equalto', '') | list) if prev_raw not in ['unknown', 'unavailable', 'none', 'None', ''] else [] -%}
+                    {%- set ns = namespace(merged=[]) -%}
+                    {%- for r in (prev_list + skipped_rooms) -%}
+                      {%- set r_clean = r | string | trim -%}
+                      {%- if r_clean != '' and r_clean not in ns.merged -%}
+                        {%- set ns.merged = ns.merged + [r_clean] -%}
+                      {%- endif -%}
+                    {%- endfor -%}
+                    {{ (ns.merged | join(', '))[:255] }}
           - if:
               - condition: template
                 value_template: "{{ notification_script != '' and skipped_rooms | length > 0 }}"
