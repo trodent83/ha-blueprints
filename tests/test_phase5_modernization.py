@@ -738,6 +738,110 @@ class TestPhase5Modernization(unittest.TestCase):
         self.assertIn("input_text.dryer_finished_time", mc_raw)
         self.assertIn("input_text.set_value", mc_raw)
 
+    def test_persistent_climate_limits_helpers_seeder_and_dashboard_popups(self):
+        with open("ha-scripts/helpers/climate_limits.yaml", encoding="utf-8") as f:
+            raw_cl = f.read()
+        self.assertNotIn("initial:", raw_cl, "climate_limits.yaml must omit 'initial:' so user limits survive HA restarts")
+        cl_data = yaml.safe_load(raw_cl)
+        self.assertIn("climate_limits_seeded", cl_data["input_boolean"])
+        defined_numbers = {f"input_number.{k}" for k in cl_data["input_number"].keys()}
+        self.assertEqual(len(defined_numbers), 36)
+
+        with open("ha-scripts/automations/climate_limits_seed_defaults.yaml", encoding="utf-8") as f:
+            seeder = yaml.safe_load(f)
+        self.assertEqual(seeder["id"], "climate_limits_seed_defaults")
+        seeded_items = {item["entity"]: item["val"] for item in seeder["actions"][0]["repeat"]["for_each"]}
+        self.assertEqual(set(seeded_items.keys()), defined_numbers)
+
+        # Verify every seeded value sits strictly within its input_number [min, max] and ordering
+        for eid, val in seeded_items.items():
+            short = eid.split(".", 1)[1]
+            spec = cl_data["input_number"][short]
+            self.assertGreaterEqual(float(val), float(spec["min"]), f"{eid} default below min")
+            self.assertLessEqual(float(val), float(spec["max"]), f"{eid} default above max")
+        for zone in ("eg", "og1", "stairs", "washroom"):
+            for metric in ("temp", "hum"):
+                vals = [
+                    float(seeded_items[f"input_number.{zone}_{metric}_{tier}"])
+                    for tier in ("alert_low", "warn_low", "warn_high", "alert_high")
+                ]
+                self.assertTrue(vals[0] < vals[1] < vals[2] < vals[3], f"Invalid tier ordering for {zone}_{metric}: {vals}")
+
+        # Verify Washroom auto-climate triggers bind above/below to input_number.washroom_auto_*
+        trigger_bindings = (
+            ("ha-scripts/automations/washroom_high_humidity_dehumidify_trigger.yaml", "above", "input_number.washroom_auto_dehum_on_hum"),
+            ("ha-scripts/automations/washroom_low_humidity_off_trigger.yaml", "below", "input_number.washroom_auto_dehum_off_hum"),
+            ("ha-scripts/automations/washroom_low_temp_heating_trigger.yaml", "below", "input_number.washroom_auto_heat_on_temp"),
+            ("ha-scripts/automations/washroom_high_temp_heating_off_trigger.yaml", "above", "input_number.washroom_auto_heat_off_temp"),
+        )
+        for path, key, helper_id in trigger_bindings:
+            with open(path, encoding="utf-8") as f:
+                auto_doc = yaml.safe_load(f)
+            numeric_trigs = [t for t in auto_doc["triggers"] if t.get("trigger") == "numeric_state"]
+            self.assertTrue(any(t.get(key) == helper_id for t in numeric_trigs), f"{path} missing {key}: {helper_id}")
+
+        # Verify dashboard T/H tokens open mode: climate_limits popups
+        for view_path in (
+            "ha-views/eg_dashboard/home_view_regions/living.yaml",
+            "ha-views/og1_dashboard/home_view_regions/living.yaml",
+            "ha-views/og1_dashboard/home_view_regions/door.yaml",
+            "ha-views/og2_dashboard/home_view_regions/door.yaml",
+            "ha-views/templates/cards/washroom_live_divider.yaml",
+            "ha-views/templates/cards/washroom_header_room_status.yaml",
+            "ha-views/templates/cards/washroom_radiator.yaml",
+        ):
+            with open(view_path, encoding="utf-8") as f:
+                raw_view = f.read()
+            self.assertIn("climate_limits", raw_view, f"{view_path} missing mode: climate_limits popup")
+
+    def test_nuki_open_latch_script_states_and_hold_lock_shortcut(self):
+        with open("ha-scripts/scripts/door_open_latch.yaml", encoding="utf-8") as f:
+            latch_doc = yaml.safe_load(f)
+        self.assertIn("door_open_latch", latch_doc)
+        seq = latch_doc["door_open_latch"]["sequence"]
+        self.assertEqual(seq[-1]["action"], "lock.open")
+        self.assertEqual(seq[-1]["target"]["entity_id"], "lock.main_door")
+
+        with open("ha-scripts/helpers/main_door_operation_state.yaml", encoding="utf-8") as f:
+            raw_op = f.read()
+        self.assertNotIn("initial:", raw_op)
+        op_doc = yaml.safe_load(raw_op)
+        self.assertEqual(
+            op_doc["input_select"]["main_door_operation_state"]["options"],
+            ["Stable", "Locking", "Unlocking", "Opening"],
+        )
+
+        with open("ha-scripts/helpers/main_door_combined_state.yaml", encoding="utf-8") as f:
+            comb_doc = yaml.safe_load(f)
+        tpl = self.env.from_string(comb_doc["template"][0]["sensor"][0]["state"])
+
+        def _eval_door(lock_st, contact_st="off", op_st="Stable"):
+            ctx = _ha_ctx({
+                "lock.main_door": lock_st,
+                "binary_sensor.main_door": contact_st,
+                "input_select.main_door_operation_state": op_st,
+            })
+            ctx["is_state"] = lambda eid, val: str(ctx["states"](eid)) == str(val)
+            env = _env()
+            env.globals.update(ctx)
+            return str(env.from_string(comb_doc["template"][0]["sensor"][0]["state"]).render()).strip()
+
+        self.assertEqual(_eval_door("locked", "off", "Opening"), "Opening")
+        self.assertEqual(_eval_door("opening", "off", "Stable"), "Opening")
+        self.assertEqual(_eval_door("open", "off", "Stable"), "Open")
+        self.assertEqual(_eval_door("unlocked", "off", "Stable"), "Closed")
+        self.assertEqual(_eval_door("locked", "off", "Stable"), "Locked")
+
+        for door_view in (
+            "ha-views/eg_dashboard/home_view_regions/door.yaml",
+            "ha-views/og1_dashboard/home_view_regions/door.yaml",
+            "ha-views/og2_dashboard/home_view_regions/door.yaml",
+        ):
+            with open(door_view, encoding="utf-8") as f:
+                raw_door = f.read()
+            self.assertIn("perform_action: script.door_toggle_lock", raw_door, f"{door_view} missing hold lock/unlock shortcut")
+            self.assertIn("opening: amber", raw_door, f"{door_view} missing Opening state styling")
+
 
 if __name__ == "__main__":
     unittest.main()
