@@ -89,6 +89,7 @@ variables:
   currently_cleaned_helper: "{{ dev_entities | select('match', '^input_number\\..*_currently_cleaned$') | first | default('none') }}"
   corridor_rooms_input: !input corridor_rooms
   state_sensor: "{{ dev_entities | select('match', '^sensor\\..*robot_state$') | first | default('none') }}"
+  task_status_sensor: "{{ dev_entities | select('match', '^sensor\\..*_task_status$') | first | default('none') }}"
 
 # 1. TRIGGER: Specifically watching for undocking and segment transitions
 triggers:
@@ -106,7 +107,9 @@ conditions:
   - condition: template
     value_template: >-
       {% set status_state = states(state_sensor) if state_sensor != 'none' else 'unknown' %}
-      {{ status_state not in ['washing', 'returning_to_wash', 'drying'] }}
+      {% set task_state = states(task_status_sensor) if (task_status_sensor is defined and task_status_sensor != 'none') else 'unknown' %}
+      {{ status_state not in ['washing', 'returning_to_wash', 'drying', 'auto_emptying', 'clean_add_water']
+         and task_state != 'completed' }}
 
 actions:
   # Notify if required helper entities are missing

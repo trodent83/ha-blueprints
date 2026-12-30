@@ -10,6 +10,7 @@ def _env():
     env = NativeEnvironment()
     env.tests["match"] = lambda val, pat: bool(re.match(pat, str(val)))
     env.tests["search"] = lambda val, pat: bool(re.search(pat, str(val)))
+    env.filters["bool"] = lambda val: val if isinstance(val, bool) else str(val).strip().lower() in ("true", "1", "yes", "on", "enable")
     return env
 
 
@@ -1207,6 +1208,91 @@ class TestPhase5Modernization(unittest.TestCase):
 
         vac_ctx = _ha_ctx({"input_select.og1_cleaning_type": "Vacuum"})
         self.assertEqual(str(opt_jinja.render(vac_ctx, clean_type_select="input_select.og1_cleaning_type")).strip(), "sweeping")
+
+    def test_announce_message_native_booleans_and_eg_fallback(self):
+        with open("ha-scripts/scripts/announce_message.yaml", encoding="utf-8") as f:
+            ann = yaml.safe_load(f)
+        seq = ann["announce_message"]["sequence"]
+        repeat_vars = seq[1]["repeat"]["sequence"][0]["variables"]
+        if_cond = seq[1]["repeat"]["sequence"][1]["if"][0]["value_template"]
+
+        floor_quiet_tpl = self.env.from_string(repeat_vars["floor_quiet"])
+        eff_tpl = self.env.from_string(repeat_vars["effective_mode"])
+        speak_tpl = self.env.from_string(repeat_vars["should_speak"])
+        fallback_tpl = self.env.from_string(repeat_vars["fallback_to_eg"])
+        in_targets_tpl = self.env.from_string(repeat_vars["in_targets"])
+        if_tpl = self.env.from_string(if_cond)
+
+        # floor_quiet returns native Python bool False when quiet_sensor is 'off'
+        ctx_quiet_off = _ha_ctx({"binary_sensor.eg_tablet_quiet_active": "off"})
+        fq = floor_quiet_tpl.render(ctx_quiet_off, t={"quiet_sensor": "binary_sensor.eg_tablet_quiet_active"}, global_quiet=False)
+        self.assertIs(fq, False)
+        self.assertEqual(str(eff_tpl.render(raw_mode="Auto", floor_quiet=fq)).strip(), "normal")
+
+        # should_speak returns native Python bool False (never truthy string "false")
+        self.assertIs(speak_tpl.render(in_targets=False, effective_priority="routine", legacy_activator_off=False, holiday_active=False, effective_mode="normal"), False)
+        self.assertIs(speak_tpl.render(in_targets=True, effective_priority="warning", legacy_activator_off=False, holiday_active=False, effective_mode="muted"), False)
+        self.assertIs(speak_tpl.render(in_targets=True, effective_priority="routine", legacy_activator_off=False, holiday_active=True, effective_mode="normal"), False)
+        self.assertIs(speak_tpl.render(in_targets=True, effective_priority="routine", legacy_activator_off=False, holiday_active=False, effective_mode="silent"), False)
+
+        # if condition explicitly casts with | bool so even string "false" evaluates False
+        self.assertIs(if_tpl.render(should_speak=False, notify_ready=True), False)
+        self.assertIs(if_tpl.render(should_speak="false", notify_ready=True), False)
+        self.assertIs(if_tpl.render(should_speak=True, notify_ready=True), True)
+
+        # Fallback to EG when no target-floor tablet is ready (e.g. floors=['og1'] with no OG1 tablet)
+        self.assertIs(fallback_tpl.render(has_ready_target_tablet=False, t={"floor": "eg"}), True)
+        self.assertIs(fallback_tpl.render(has_ready_target_tablet=False, t={"floor": "og1"}), False)
+        self.assertIs(in_targets_tpl.render(t={"floor": "eg"}, target_floors=["og1"], fallback_to_eg=True), True)
+
+        # Once OG1 tablet exists (has_ready_target_tablet=True), EG fallback turns off
+        self.assertIs(fallback_tpl.render(has_ready_target_tablet=True, t={"floor": "eg"}), False)
+        self.assertIs(in_targets_tpl.render(t={"floor": "eg"}, target_floors=["og1"], fallback_to_eg=False), False)
+
+    def test_vacuum_clear_tasks_and_queue_manager_ignore_post_clean_dock_washing(self):
+        with open("ha-scripts/automations/vacuum_clear_tasks_on_start.yaml", encoding="utf-8") as f:
+            clear_auto = yaml.safe_load(f)
+        trig_by_id = {t["id"]: t for t in clear_auto["triggers"]}
+        for tid, expected_ent in (
+            ("eg_cleaning_started", "sensor.eg_cleaning_robot_task_status"),
+            ("og1_cleaning_started", "sensor.og1_robot_task_status"),
+        ):
+            t = trig_by_id[tid]
+            self.assertEqual(t["entity_id"], expected_ent)
+            self.assertEqual(set(t["from"]), {"completed", "idle"})
+            self.assertTrue({"completed", "idle", "paused", "unavailable", "unknown"}.issubset(set(t["not_to"])))
+
+        class _HALoader(yaml.SafeLoader):
+            pass
+
+        _HALoader.add_constructor("!input", lambda loader, node: f"!input {loader.construct_scalar(node)}")
+        with open("ha-blueprints/automation/homeassistant/vacuum_queue_manager.yaml", encoding="utf-8") as f:
+            qm = yaml.load(f, Loader=_HALoader)
+
+        ts_tpl = self.env.from_string(qm["variables"]["task_status_sensor"])
+        discovered = ts_tpl.render(dev_entities=["sensor.og1_robot_state", "sensor.og1_robot_task_status"])
+        self.assertEqual(discovered, "sensor.og1_robot_task_status")
+
+        cond_tpl = self.env.from_string(qm["conditions"][0]["value_template"])
+        # Blocked when task_status is completed (dock wash race)
+        self.assertFalse(_is_ha_truthy(cond_tpl.render(
+            _ha_ctx({"sensor.og1_robot_state": "auto_emptying", "sensor.og1_robot_task_status": "completed"}),
+            state_sensor="sensor.og1_robot_state",
+            task_status_sensor="sensor.og1_robot_task_status",
+        )))
+        # Blocked for each dock maintenance state even if task_status is not completed
+        for dock_state in ("washing", "returning_to_wash", "drying", "auto_emptying", "clean_add_water"):
+            self.assertFalse(_is_ha_truthy(cond_tpl.render(
+                _ha_ctx({"sensor.og1_robot_state": dock_state, "sensor.og1_robot_task_status": "cleaning"}),
+                state_sensor="sensor.og1_robot_state",
+                task_status_sensor="sensor.og1_robot_task_status",
+            )), f"Should block dock state {dock_state}")
+        # Allowed during active room cleaning
+        self.assertTrue(_is_ha_truthy(cond_tpl.render(
+            _ha_ctx({"sensor.og1_robot_state": "sweeping_and_mopping", "sensor.og1_robot_task_status": "cleaning"}),
+            state_sensor="sensor.og1_robot_state",
+            task_status_sensor="sensor.og1_robot_task_status",
+        )))
 
 
 if __name__ == "__main__":
