@@ -562,10 +562,11 @@ class TestPhase5Modernization(unittest.TestCase):
         ):
             self.assertIn(eid, popup_raw)
 
-        # Check all 4 per-floor popup templates
+        # Check all 4 per-floor popup templates render Studio Slate mode: tablet_quiet
         for fl in ("eg", "og1", "og2", "ug"):
             with open(f"ha-views/templates/cards/tablet_audio_popup_{fl}.yaml", encoding="utf-8") as f:
                 fl_popup = f.read()
+            self.assertIn("mode: tablet_quiet", fl_popup)
             for eid in (
                 f"input_select.{fl}_tablet_audio_mode",
                 f"binary_sensor.{fl}_tablet_quiet_active",
@@ -590,16 +591,16 @@ class TestPhase5Modernization(unittest.TestCase):
             self.assertIn(f"binary_sensor.{fl}_tablet_quiet_active", hdr_raw, f"{hdr_path} missing per-floor quiet sensor")
             self.assertIn(f"tablet_audio_popup_{fl}.yaml", hdr_raw, f"{hdr_path} missing per-floor popup include")
 
-        # Check hold_action across all 3 floor door.yaml files
-        for floor_door in (
-            "ha-views/eg_dashboard/home_view_regions/door.yaml",
-            "ha-views/og1_dashboard/home_view_regions/door.yaml",
-            "ha-views/og2_dashboard/home_view_regions/door.yaml",
+        # Check hold_action across all 3 floor door.yaml files opens that floor's unified Tablet & Quiet Period popup
+        for floor_door, fl in (
+            ("ha-views/eg_dashboard/home_view_regions/door.yaml", "eg"),
+            ("ha-views/og1_dashboard/home_view_regions/door.yaml", "og1"),
+            ("ha-views/og2_dashboard/home_view_regions/door.yaml", "og2"),
         ):
             with open(floor_door, encoding="utf-8") as f:
                 door_raw = f.read()
             self.assertIn("hold_action:", door_raw)
-            self.assertIn("quiet_time_popup.yaml", door_raw)
+            self.assertIn(f"tablet_audio_popup_{fl}.yaml", door_raw)
 
     def test_vacuum_offline_error_monitor_ignores_empty_or_cleared_errors(self):
         cases = (
@@ -841,6 +842,40 @@ class TestPhase5Modernization(unittest.TestCase):
                 raw_door = f.read()
             self.assertIn("perform_action: script.door_toggle_lock", raw_door, f"{door_view} missing hold lock/unlock shortcut")
             self.assertIn("opening: amber", raw_door, f"{door_view} missing Opening state styling")
+
+    def test_kiosk_display_face_and_darkness_helpers_sync_and_battery_hold_popup(self):
+        with open("ha-scripts/helpers/kiosk_display_settings.yaml", encoding="utf-8") as f:
+            raw_kd = f.read()
+        self.assertNotIn("initial:", raw_kd, "kiosk_display_settings.yaml must omit 'initial:' so user edits persist")
+        kd = yaml.safe_load(raw_kd)
+        for b_key in ("eg_kiosk_settings_seeded", "eg_kiosk_face_detection", "eg_kiosk_darkness_screen_off"):
+            self.assertIn(b_key, kd["input_boolean"])
+        for n_key in ("eg_kiosk_face_confidence", "eg_kiosk_motion_sensitivity", "eg_kiosk_camera_fps", "eg_kiosk_darkness_limit", "eg_kiosk_media_volume"):
+            self.assertIn(n_key, kd["input_number"])
+
+        with open("ha-scripts/automations/kiosk_display_settings_sync.yaml", encoding="utf-8") as f:
+            raw_sync = f.read()
+        sync_doc = yaml.safe_load(raw_sync)
+        self.assertEqual(sync_doc["id"], "kiosk_display_settings_sync")
+        for fk_key in (
+            "startURL", "defaultWebviewBackgroundColor", "cloudServiceLocation", "webcamAccess",
+            "ignoreMotionWhenScreensaverOnOff", "screenOnOnMovement", "motionFps",
+            "detectFaces", "detectMotionOnlyWithFaces", "detectFacesConfidence", "motionSensitivity",
+            "detectDarkness", "screenOffInDarkness", "disableScreenOff", "darknessLevel"
+        ):
+            self.assertIn(fk_key, raw_sync)
+        self.assertIn("media_player.volume_set", raw_sync)
+        self.assertIn("alarm_wake", raw_sync)
+        self.assertIn("number.tab_20_wifi_screensaver_timer", raw_sync)
+
+        with open("ha-views/templates/cards/overview_region.yaml", encoding="utf-8") as f:
+            ov_raw = f.read()
+        self.assertIn("kiosk_control_popup_eg.yaml", ov_raw)
+
+        with open("ha-views/templates/cards/kiosk_control_popup_eg.yaml", encoding="utf-8") as f:
+            kc_doc = yaml.safe_load(f)
+        self.assertEqual(kc_doc["mode"], "kiosk_control")
+        self.assertEqual(kc_doc["kiosk_prefix"], "tab_20_wifi")
 
 
 if __name__ == "__main__":
