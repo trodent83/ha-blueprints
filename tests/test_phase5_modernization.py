@@ -1294,6 +1294,53 @@ class TestPhase5Modernization(unittest.TestCase):
             task_status_sensor="sensor.og1_robot_task_status",
         )))
 
+    def test_kiosk_display_sync_targets_changed_key_without_webview_reload(self):
+        with open("ha-scripts/automations/kiosk_display_settings_sync.yaml", encoding="utf-8") as f:
+            sync_doc = yaml.safe_load(f)
+
+        trigger_ids = {t.get("id") for t in sync_doc["triggers"]}
+        for expected_id in (
+            "startup", "reloaded", "face_toggle", "darkness_toggle",
+            "camera_fps", "face_confidence", "motion_sensitivity", "darkness_limit",
+            "volume_changed", "alarm_wake",
+        ):
+            self.assertIn(expected_id, trigger_ids)
+
+        # Find all guarded `if` blocks in actions and map trigger.id condition -> fully_kiosk keys inside
+        key_guards = {}
+        for step in sync_doc["actions"]:
+            if "if" not in step or "then" not in step:
+                continue
+            cond_tpl = step["if"][0].get("value_template", "")
+            for sub in step["then"]:
+                if sub.get("action") == "fully_kiosk.set_config":
+                    key_guards[sub["data"]["key"]] = cond_tpl
+
+        for reload_key in ("startURL", "defaultWebviewBackgroundColor", "cloudServiceLocation", "webcamAccess", "ignoreMotionWhenScreensaverOnOff"):
+            self.assertIn(reload_key, key_guards, f"{reload_key} must be inside a guarded if block")
+            tpl = self.env.from_string(key_guards[reload_key])
+            for trig_id in ("startup", "reloaded"):
+                self.assertTrue(_is_ha_truthy(tpl.render(trigger={"id": trig_id})), f"{reload_key} should run on {trig_id}")
+            for tweak_id in ("face_confidence", "darkness_limit", "camera_fps", "motion_sensitivity", "face_toggle", "darkness_toggle"):
+                self.assertFalse(_is_ha_truthy(tpl.render(trigger={"id": tweak_id})), f"{reload_key} must NOT run on {tweak_id}")
+
+        # Targeted keys run only on startup/reloaded + their own trigger
+        targeted = {
+            "motionFps": "camera_fps",
+            "detectFacesConfidence": "face_confidence",
+            "motionSensitivity": "motion_sensitivity",
+            "darknessLevel": "darkness_limit",
+            "detectFaces": "face_toggle",
+            "detectDarkness": "darkness_toggle",
+        }
+        for fk_key, own_trig in targeted.items():
+            self.assertIn(fk_key, key_guards)
+            tpl = self.env.from_string(key_guards[fk_key])
+            self.assertTrue(_is_ha_truthy(tpl.render(trigger={"id": own_trig})))
+            self.assertTrue(_is_ha_truthy(tpl.render(trigger={"id": "startup"})))
+            other_trig = "darkness_limit" if own_trig != "darkness_limit" else "face_confidence"
+            self.assertFalse(_is_ha_truthy(tpl.render(trigger={"id": other_trig})))
+
 
 if __name__ == "__main__":
     unittest.main()
